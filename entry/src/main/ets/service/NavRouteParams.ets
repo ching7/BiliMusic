@@ -194,6 +194,11 @@ export const LOGIN_GATED_ROUTES: string[] = [];
  * 不要自己碰 getParamByName 的原始返回值。
  */
 export class NavRouteParamReader {
+  static opensToday(stack: NavPathStack): boolean {
+    const params: ESObject = stack.getParamByName('ListenDiary');
+    return Array.isArray(params) && params.length > 0 && params[params.length - 1] === 'today';
+  }
+
   /** 取 UpSpace 路由参数；栈上没有 / 类型不符返回 null（按无参兜底） */
   static readUpSpaceParam(stack: NavPathStack): UpSpaceRouteParam | null {
     const params: ESObject = stack.getParamByName('UpSpace');

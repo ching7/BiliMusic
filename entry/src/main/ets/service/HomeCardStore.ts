@@ -1,6 +1,6 @@
 /**
  * 首页快捷卡行「歌单卡」存储（加入首页的歌单 id 列表，最多
- * HOME_PLAYLIST_CARDS_MAX 个；快捷卡行 = 最近播放 1 卡 + 歌单卡 ≤9，共 10 卡）。
+ * HOME_PLAYLIST_CARDS_MAX 个，展示在首页「自选歌单」分类）。
  *
  * 与 `SearchHistoryStore` 同一套写法：**内存快照即真源**（AppPreferences 读是
  * 同步 getSync、写是异步 put + flush，先换快照再落盘，写完立刻读必得新值）。
@@ -14,7 +14,7 @@
 import { PREF_HOME_PLAYLIST_CARDS, STORE_LIBRARY_REV } from '../common/Constants';
 import { AppPreferences } from '../preferences/AppPreferences';
 
-/** 首页歌单卡上限（快捷卡行共 10 卡 = 最近播放 1 + 歌单 9） */
+/** 首页自选歌单上限 */
 export const HOME_PLAYLIST_CARDS_MAX: number = 9;
 
 let idsCache: string[] | null = null;

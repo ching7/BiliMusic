@@ -1,36 +1,4 @@
-/**
- * 首页快捷卡行（MusicHome HeroBannerSection 移植）。
- *
- * MusicHome 手机首页 hero 横滑轮播的 BiliMusic 落地：竖版封面卡 + 底部
- * 半透明信息条（badge 小标 + 标题/副题 + 播放按钮），语义本地化——
- *   · 最近播放卡（原「现在就听」位）：封面 = 最近一首歌封面，标题 = 最近
- *     一首歌名；点播放按钮 = playAll(最近播放全量)（RecentPage「播放全部」
- *     同语义）；点卡 = 进最近播放页（'Recent'）。
- *   · 收藏歌单卡（原「每日30首」位）：用户在歌单列表 ⋯ 菜单「加入首页」
- *     自选（HomeCardStore 持久化，加入顺序即显示顺序）；点播放按钮 =
- *     playAll(整个歌单)；点卡 = 订阅歌单进 UP 主页 / 普通歌单进详情
- *     （PlaylistsPage.openPlaylist 同款双分支）。小标按来源显示
- *     「订阅 / 收藏歌单」，副题「N 个投稿 / N 首」与歌单页口径一致。
- *   · 「+」添加卡（尾部顺延）：点开宿主 HomePage 的歌单选择器，选中即
- *     等效歌单页 ⋯ 菜单「加入首页」；歌单卡满 HOME_PLAYLIST_CARDS_MAX 张隐藏。
- *   · 歌单卡长按：显式 LongPressGesture 驱动 bindMenu(isShow) 菜单
- *     （移出首页 / 更换歌单，动作经 onRemoveCard / onReplaceCard 回宿主）；
- *     最近播放卡 / 「+」卡不挂（固定卡无此语义）。
- *   · 上限 10 卡：最近播放 1 + 歌单 9（HOME_PLAYLIST_CARDS_MAX）。
- *
- * 数据由宿主 HomePage 持有（refreshQuickCards 经 STORE_LIBRARY_REV 驱动重灌），
- * 本组件纯展示 + 交互：@Prop 两个数组，不自己读写 LibraryStore（Tabs 常驻页
- * 刷新铁律在宿主侧统一收口）。
- *
- * 几何（MusicHome 187×234 按手机屏占比缩小）：卡 156×184 / 圆角 16 / 间距 12，
- * 行左右缘 NAV_H_PADDING 与搜索框行、chip 条共用同一条水平基线；两卡半可见
- * 暗示可横滑。信息条底衬半透明深色 + BACKGROUND_THICK 模糊，白字在任意
- * 封面下都可读（曾用 BACKGROUND_ULTRA_THICK「超远距景深」档，真机 GPU
- * 开销过高降一档；半透明深衬底已在，降档后可读性无损。BlurStyle 无
- * MATERIAL 档 —— 该档为 iOS 术语，HarmonyOS 对应阶梯是
- * BACKGROUND_THIN/REGULAR/THICK/ULTRA_THICK）。
- */
-
+/** 首页「自选歌单」中的快捷卡，加入顺序与 HomeCardStore 保持一致。 */
 import { Track, Playlist } from '../model/MusicModels';
 import { CoverImage } from './CoverImage';
 import { MusicPlayer } from '../player/MusicPlayer';
@@ -43,8 +11,6 @@ import { NAV_H_PADDING } from '../utils/NavTitleStyle';
 import { PRESS_SCALE, PRESS_ANIM_MS } from '../common/constants/InteractionConstants';
 import { STORE_THEME_DEEP, STORE_THEME_PRIMARY } from '../common/Constants';
 
-/** 单卡宽（vp）：两卡半可见暗示可横滑 */
-const QUICK_CARD_WIDTH_VP: number = 156;
 /** 单卡高（vp） */
 const QUICK_CARD_HEIGHT_VP: number = 184;
 /** 卡间距（vp） */
@@ -76,18 +42,8 @@ interface QuickCardContentView {
   playTracks: Track[];
 }
 
-/** 单卡外壳参数（最近播放卡用）：内容 + 交互（按压 key / 点卡导航） */
-interface QuickCardView extends QuickCardContentView {
-  /** 按压高亮 / 触摸归属 key */
-  key: string;
-  /** 点整卡导航 */
-  onOpen: () => void;
-}
-
 @Component
 export struct HomeQuickCards {
-  /** 最近播放全量（最近在前，7 天窗口已过滤）；空 = 占位形态（仍可点进最近播放页） */
-  @Prop recentTracks: Track[] = [];
   /** 已加入首页的歌单卡（加入顺序即显示顺序；已删歌单由宿主 refresh 过滤） */
   @Prop cardPlaylists: Playlist[] = [];
   /** UP 订阅投稿数缓存（upMid → archiveCount，0 = 未知）：宿主 HomePage 读
@@ -95,14 +51,14 @@ export struct HomeQuickCards {
   @Prop upArchiveCounts: Map<string, number> = new Map();
   /** 「+」卡点击：宿主弹选择器（本组件纯展示，对话框由 HomePage 持有） */
   onAddClick: () => void = (): void => {};
-  /** 歌单卡长按菜单「移出首页」：宿主执行移出并提示（最近播放卡不挂菜单） */
+  /** 歌单卡长按菜单「移出首页」：宿主执行移出并提示 */
   onRemoveCard: (p: Playlist) => void = (_p: Playlist): void => {};
   /** 歌单卡长按菜单「更换歌单」：宿主弹更换选择器（原位替换语义） */
   onReplaceCard: (p: Playlist) => void = (_p: Playlist): void => {};
   /** 主题色深 / 主：空封面渐变占位跟随切色刷新 */
   @StorageProp(STORE_THEME_DEEP) themeDeep: string = '#C2185B';
   @StorageProp(STORE_THEME_PRIMARY) themePrimary: string = '#FB7299';
-  /** 按压中的卡 key（'recent' 或歌单 id）：单指同一时刻只按一卡，一个变量驱动任意卡缩放 */
+  /** 按压中的卡 key（歌单 id 或 'add'）：单指同一时刻只按一卡，一个变量驱动任意卡缩放 */
   @State pressedKey: string = '';
   /**
    * 歌单卡长按菜单在架的卡 id（'' = 无）：显式 LongPressGesture 置位驱动
@@ -120,7 +76,7 @@ export struct HomeQuickCards {
     }
   }
 
-  /** 空封面渐变占位（最近播放无记录 / 歌单无封面）：主题双色渐变 + 音乐图形 */
+  /** 空封面渐变占位（歌单无封面）：主题双色渐变 + 音乐图形 */
   @Builder
   private EmptyCover() {
     Column() {
@@ -136,35 +92,6 @@ export struct HomeQuickCards {
       colors: [[this.themeDeep, 0.0], [this.themePrimary, 1.0]]
     })
     .justifyContent(FlexAlign.Center)
-  }
-
-  /**
-   * 最近播放卡：点播放 = playAll(最近播放全量)；点卡 = 进最近播放页。
-   *
-   * ⚠️ [0] 索引读必须用空安全链（?. / ??）而不是 `length > 0 ? [0].x : ''` 三元：
-   * release 编译器会把 @Builder 内联 + 三元守卫提升进 if 条件，分支回调体里只剩
-   * 裸 `recentTracks[0].x` —— 清空最近播放后该回调被脏元素更新重跑，[0] 为
-   * undefined 直接 JSCrash（TypeError: Cannot read property coverUrl of
-   * undefined，实测见 er/ 崩溃日志）。空安全链无法被提升剥离，重跑永远安全；
-   * 空数组时兜底值与原三元语义完全一致。
-   */
-  @Builder
-  private RecentCard() {
-    this.QuickCard({
-      coverUrl: this.recentTracks[0]?.coverUrl ?? '',
-      altText: this.recentTracks[0]?.title ?? '',
-      badgeGlyph: $r('sys.symbol.clock_fill'),
-      badgeText: '最近播放',
-      title: this.recentTracks[0]?.title ?? '暂无播放记录',
-      subtitle: this.recentTracks.length > 0 ? `${this.recentTracks.length} 首` : '去听点什么吧',
-      showPlay: this.recentTracks.length > 0,
-      playA11y: '播放最近播放',
-      playTracks: this.recentTracks,
-      key: 'recent',
-      onOpen: (): void => {
-        NavStackHolder.push('Recent', undefined);
-      }
-    })
   }
 
   /** 歌单卡小标：UP 订阅显示「订阅」，其余（普通歌单 / 收藏夹镜像）维持「收藏歌单」 */
@@ -211,7 +138,7 @@ export struct HomeQuickCards {
         playTracks: p.tracks
       })
     }
-    .width(QUICK_CARD_WIDTH_VP)
+    .width('100%')
     .height(QUICK_CARD_HEIGHT_VP)
     .borderRadius(QUICK_CARD_RADIUS_VP)
     .clip(true)
@@ -274,7 +201,7 @@ export struct HomeQuickCards {
   }
 
   /** 快捷卡内容（Stack 子内容，纯视觉）：封面（空则渐变占位）+ 底部半透明信息条
-   * （小标 + 标题/副题 + 播放按钮）。QuickCard / PlaylistCard 两个外壳复用。 */
+   * （小标 + 标题/副题 + 播放按钮）。用于普通歌单和 UP 订阅。 */
   @Builder
   private QuickCardContent(v: QuickCardContentView) {
     if (v.coverUrl.length > 0) {
@@ -345,31 +272,7 @@ export struct HomeQuickCards {
     .width('100%')
     .alignItems(HorizontalAlign.Start)
     .backgroundColor('rgba(0, 0, 0, 0.30)')
-    // BACKGROUND_THICK 档（BACKGROUND_ULTRA_THICK 降一档，见文件头注释）
     .backgroundBlurStyle(BlurStyle.BACKGROUND_THICK)
-  }
-
-  /** 快捷卡外壳（最近播放卡）：内容 + 尺寸圆角 + 按压缩放 + 点卡导航 */
-  @Builder
-  private QuickCard(v: QuickCardView) {
-    Stack({ alignContent: Alignment.Bottom }) {
-      this.QuickCardContent(v)
-    }
-    .width(QUICK_CARD_WIDTH_VP)
-    .height(QUICK_CARD_HEIGHT_VP)
-    .borderRadius(QUICK_CARD_RADIUS_VP)
-    .clip(true)
-    .scale({
-      x: this.pressedKey === v.key ? PRESS_SCALE : 1,
-      y: this.pressedKey === v.key ? PRESS_SCALE : 1
-    })
-    .animation({ duration: PRESS_ANIM_MS, curve: Curve.EaseOut })
-    .onTouch((event: TouchEvent): void => {
-      this.setPressed(event.type, v.key);
-    })
-    .onClick((): void => {
-      v.onOpen();
-    })
   }
 
   /** 「+」添加卡（尾部顺延）：点开宿主的歌单选择器；满额由 build 内条件隐藏 */
@@ -383,7 +286,7 @@ export struct HomeQuickCards {
         .fontSize(13)
         .fontColor(this.themePrimary)
     }
-    .width(QUICK_CARD_WIDTH_VP)
+    .width('100%')
     .height(QUICK_CARD_HEIGHT_VP)
     .borderRadius(QUICK_CARD_RADIUS_VP)
     .clip(true)
@@ -405,29 +308,50 @@ export struct HomeQuickCards {
     .accessibilityText('添加歌单到首页')
   }
 
-  build() {
-    Scroll() {
-      Row({ space: QUICK_CARD_GAP_VP }) {
-        this.RecentCard()
-        ForEach(
-          this.cardPlaylists,
-          (p: Playlist): void => {
-            this.PlaylistCard(p)
-          },
-          // 内容键（歌单页 / 下载页同款）：键含名称与副题（曲目数 / 投稿数），
-          // 数据变化即重建对应卡 —— 纯 id 键会让已挂载卡的数字停在首次挂载值
-          (p: Playlist): string => `qcard_${p.id}_${p.name}_${this.cardSubtitleOf(p)}`
-        )
-        // 「+」添加卡尾部顺延：满额（HOME_PLAYLIST_CARDS_MAX）隐藏
-        if (this.cardPlaylists.length < HOME_PLAYLIST_CARDS_MAX) {
+  @Builder
+  private PlaylistGrid() {
+    GridRow({ columns: { xs: 2, sm: 2, md: 3, lg: 4, xl: 5, xxl: 6 }, gutter: QUICK_CARD_GAP_VP }) {
+      ForEach(this.cardPlaylists, (p: Playlist): void => {
+        GridCol() {
+          this.PlaylistCard(p)
+        }
+      }, (p: Playlist): string => `qcard_${p.id}_${p.name}_${p.coverUrl}_${this.cardSubtitleOf(p)}`)
+      if (this.cardPlaylists.length < HOME_PLAYLIST_CARDS_MAX) {
+        GridCol() {
           this.AddCard()
         }
       }
-      .padding({ left: NAV_H_PADDING, right: NAV_H_PADDING })
     }
-    .scrollBar(BarState.Off)
-    .scrollable(ScrollDirection.Horizontal)
     .width('100%')
-    .align(Alignment.Start)
+    .padding({ left: NAV_H_PADDING, right: NAV_H_PADDING })
+  }
+
+  build() {
+    if (this.cardPlaylists.length === 0) {
+      Column({ space: 10 }) {
+        SymbolGlyph($r('sys.symbol.music_note_list'))
+          .fontSize(32)
+          .fontColor([this.themePrimary])
+        Text('把常听的歌单放在这里')
+          .fontSize(16)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.text_primary'))
+        Text('最多可添加 ' + HOME_PLAYLIST_CARDS_MAX + ' 个歌单，长按可更换或移出')
+          .fontSize(13)
+          .fontColor($r('app.color.text_secondary'))
+          .textAlign(TextAlign.Center)
+        Button('选择歌单')
+          .fontSize(14)
+          .height(40)
+          .margin({ top: 6 })
+          .fontColor(Color.White)
+          .backgroundColor(this.themeDeep)
+          .onClick((): void => { this.onAddClick(); })
+      }
+      .width('100%')
+      .padding({ top: 36, left: NAV_H_PADDING, right: NAV_H_PADDING })
+    } else {
+      this.PlaylistGrid()
+    }
   }
 }

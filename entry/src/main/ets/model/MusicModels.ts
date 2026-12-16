@@ -165,22 +165,20 @@ export interface Track {
    */
   localFilePath?: string;
   /**
-   * 分区名（B 站 tname，如「音乐」「鬼畜」）。仅首页三源（热门/推荐/排行榜）映射时
-   * 落值，「首页筛选」的分区屏蔽/仅看按它匹配。可缺 = 数据源没给 → 筛选按
-   * 「字段缺失放行」跳过该维度。只在内存与首页缓存（home_feed_cache 文件）里
-   * 存活，slimTrack 不带（歌单/最近播放等落盘场景用不上）。
+   * 首页分区筛选与漫游选歌共用。保留到最近播放和收藏，避免非音乐视频被重新抽中。
    */
   category?: string;
   /**
    * 推荐理由（rcmd_reason.content，如「热门」「百万播放」）。首页筛选的关键词
-   * 匹配把它并入文本域。存活范围同 category。
+   * 匹配把它并入文本域。仅在首页缓存中保留。
    */
   rcmdReason?: string;
   /**
    * 点赞数。0 = 数据源没给（feed/rcmd 通道 stat 往往只有 view）—— 首页筛选的
-   * 赞率维度按「0 = 未知」放行，不误滤。存活范围同 category。
+   * 赞率维度按「0 = 未知」放行，不误滤。仅在首页缓存中保留。
    */
   likeCount?: number;
+  favoriteCount?: number;
   /**
    * 直播标记：true = 这是一条「B 站直播间」条目（听直播），duration 恒为 0，
    * bvid/aid/cid 为空，播放走 audioUrl 里的直播流（HLS m3u8 / FLV，地址几分钟
@@ -223,6 +221,7 @@ export function buildTrack(partial: Partial<Track>): Track {
     category: partial.category,
     rcmdReason: partial.rcmdReason,
     likeCount: partial.likeCount,
+    favoriteCount: partial.favoriteCount,
     // 音量均衡元数据（可缺）：undefined 不参与 JSON.stringify；重播重解析时刷新
     audioLoudness: partial.audioLoudness,
     // 直播条目标记与房间号（可缺）：undefined 不参与 JSON.stringify；
@@ -335,8 +334,9 @@ export function slimTrack(track: Track): Track {
     // 队列快照 / 最近播放恢复后，直播条目仍按 roomId 重新取流，
     // 丢字段会被当 bvid='' 的坏点播条目、播放直接失败。
     isLive: track.isLive,
-    roomId: track.roomId
-    // 刻意不带 category / rcmdReason / likeCount：首页筛选元数据只在内存与
+    roomId: track.roomId,
+    category: track.category
+    // 刻意不带 rcmdReason / likeCount：首页筛选元数据只在内存与
     // 首页缓存文件（HomeFeedCacheStore，走整表 JSON 无 8192 预算）里存活，
     // 歌单 / 最近播放 / 队列快照等落盘场景用不上，带了白涨字节预算。
   };
@@ -674,12 +674,6 @@ export interface AppSettings {
    */
    floatLyricEntryEnabled: boolean;
   /**
-   * 拾音页签显隐（设置 → 外观；默认开）：关闭后底部导航不渲染拾音页签
-   * （Index 按 AppStorage 镜像条件渲染 TabContent），听歌记录照常采集，
-   * 重新打开即恢复完整数据展示。运行时镜像 STORE_SHOW_DIARY_TAB。
-   */
-  showDiaryTab: boolean;
-  /**
    * 设置页签显隐（设置 → 外观；默认开）：关闭后底部导航不渲染设置页签；
    * 恢复入口 = 长按首页「BiliMusic」标题（写回偏好 + 自动切到设置页签）。
    * 运行时镜像 STORE_SHOW_SETTINGS_TAB。
@@ -694,9 +688,7 @@ export interface AppSettings {
    */
    fontScale: number;
   /**
-   * 首页快捷卡显隐（设置 → 外观「底部导航与迷你栏」区块；默认开）：关闭后
-   * 首页搜索框下方的快捷卡行（最近播放卡 + 歌单卡）整行隐藏，卡片数据照常
-   * 维护、重新打开即恢复。运行时镜像 STORE_SHOW_HOME_CARDS。
+   * 首页播放卡显隐。沿用原偏好，最近播放与自选歌单始终可见。
    */
   showHomeCards: boolean;
 }
@@ -747,7 +739,6 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   floatLyricEnabled: false,
   floatLyricLocked: false,
   floatLyricEntryEnabled: true,
-  showDiaryTab: true,
   showSettingsTab: true,
   fontScale: 1.0,
   showHomeCards: true
@@ -945,6 +936,8 @@ export interface DownloadTask {
 // ===== B 站 API 原始结构（仅用于解析，字段按需保留） =====
 
 export interface SearchResultItem {
+  copyright?: number;
+  typename?: string;
   bvid: string;
   aid: number;
   title: string;
@@ -957,6 +950,8 @@ export interface SearchResultItem {
   play: number;
   videoReview: number;
   duration: string;
+  like?: number;
+  favorites?: number;
   pubdate: number;
   pic: string;
   description: string;
@@ -1015,6 +1010,7 @@ export interface VideoChapter {
 }
 
 export interface VideoDetail {
+  tname?: string;
   bvid: string;
   aid: number;
   title: string;
@@ -1186,6 +1182,7 @@ export interface PlayUrlData {
 }
 
 export interface TrackSource {
+  category?: string;
   bvid: string;
   aid: number;
   cid: number;

@@ -3,7 +3,7 @@
  *   · 主题：主题（菜单弹层选择）/ 主题色（bindSheet 半屏 8 色面板）
  *   · 播放页：进度条样式 / 收起动画 / 封面风格（均菜单弹层选择，播放页「加入歌单」弹层同款）
  *   · 全局外观：条目展示 / 沉浸光感材质（均菜单弹层选择；精美档设备能力门控灰置）
- *   · 底部导航与迷你栏：底部导航布局（菜单弹层选择，SM 断点才渲染）/ 迷你栏进度条 / 自动展开收起（SM 断点才渲染）/ 拾音页签 / 设置页签（均可隐藏底部导航对应页签）
+ *   · 底部导航与迷你栏：底部导航布局（菜单弹层选择，SM 断点才渲染）/ 迷你栏进度条 / 自动展开收起（SM 断点才渲染）/ 设置页签显隐
  *
  * 主题深浅 / 主题色经 publishThemeColors 写 AppStorage，全局组件 @StorageProp 订阅
  * 即时刷新，无需重启；样式类设置（进度条 / 收起动画 / 封面风格 / 底部导航布局 /
@@ -29,7 +29,6 @@ import {
   STORE_ITEM_DISPLAY_STYLE,
   STORE_MINI_BAR_PROGRESS,
   STORE_MINI_BAR_AUTO_EXPAND,
-  STORE_SHOW_DIARY_TAB,
   STORE_SHOW_SETTINGS_TAB,
   STORE_SHOW_HOME_CARDS,
   STORE_IMMERSIVE_MATERIAL_TIER,
@@ -932,32 +931,6 @@ export struct AppearanceSettingsPage {
 
             CardDivider()
 
-            // 拾音页签显隐：关闭后底部导航不渲染拾音页签（Index 条件渲染
-            // TabContent + 重锚，即时生效无需重启）；听歌记录照常采集，
-            // 重新打开即恢复完整数据展示。写偏好 + AppStorage 镜像
-            // （STORE_SHOW_DIARY_TAB）。各形态底部导航均受影响，不做断点隐藏。
-            HdsListItemCard({
-              textItem: {
-                primaryText: { text: '拾音页签' },
-                secondaryText: { text: '在底部导航显示拾音页，听歌记录不受影响' }
-              },
-              suffixItem: new SuffixSwitch({
-                isCheck: this.settings.showDiaryTab,
-                selectColor: this.themePrimary,
-                onChange: (v: boolean): void => {
-                  this.update((s: AppSettings): void => {
-                    s.showDiaryTab = v;
-                  });
-                  AppStorage.setOrCreate(STORE_SHOW_DIARY_TAB, v);
-                }
-              }),
-              cardBackgroundColor: Color.Transparent,
-              cardPrefixMargin: 0,
-              cardSuffixMargin: 0
-            })
-
-            CardDivider()
-
             // 设置页签显隐：同款条件渲染（STORE_SHOW_SETTINGS_TAB 镜像）。
             // 关闭时 toast 提示恢复方式 —— 隐藏后底部导航不再有设置页，
             // 唯一恢复入口是长按首页「BiliMusic」标题（Index.homeTitleRow）。
@@ -986,14 +959,11 @@ export struct AppearanceSettingsPage {
 
             CardDivider()
 
-            // 首页快捷卡显隐：关闭后首页搜索框下方的快捷卡行（最近播放卡 +
-            // 歌单卡）整行隐藏，卡片数据照常维护、重新打开即恢复。写偏好 +
-            // AppStorage 镜像（STORE_SHOW_HOME_CARDS），HomePage 的
-            // @StorageProp + @Watch 订阅即时生效（chips 触栏阈值同步收缩）。
+            // 仅控制漫游卡，最近播放和自选歌单始终可从分类栏访问。
             HdsListItemCard({
               textItem: {
-                primaryText: { text: '首页快捷卡' },
-                secondaryText: { text: '在首页显示最近播放与歌单快捷卡' }
+                primaryText: { text: '首页播放卡' },
+                secondaryText: { text: '在搜索框下显示随机漫游和此刻听' }
               },
               suffixItem: new SuffixSwitch({
                 isCheck: this.settings.showHomeCards,

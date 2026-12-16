@@ -39,7 +39,8 @@ function formatPlayCount(n: number): string {
 
 /** 副行文本：「N播放 · N首」（两模式共用同一口径） */
 function subtitleOf(p: NeteasePlaylistSummary): string {
-  return `${formatPlayCount(p.playCount)}播放 · ${p.trackCount}首`;
+  const saved: string = p.bookCount === undefined ? '' : ` · ${formatPlayCount(p.bookCount)}收藏`;
+  return `${formatPlayCount(p.playCount)}播放${saved} · ${p.trackCount}首`;
 }
 
 /** 点击：进 NeteasePlaylist 预览页（首帧兜底参数 = 网格行已有数据） */

@@ -109,7 +109,37 @@ import {
   NAV_TRANSITION_MS
 } from '../common/constants/InteractionConstants';
 
-/** 搜索结果的标题里有 <em class="keyword"> 高亮标签，必须剥掉（统一用 TextUtil.stripHtmlTags）。 */
+// 两项分别按名次计分，避免秒级时间戳和点赞绝对值量纲不同。同值同名次。
+function videoRanks(items: Track[], byTime: boolean): Map<number, number> {
+  const values: number[] = items.map((t: Track): number => byTime ? t.pubdate : (t.likeCount ?? -1));
+  values.sort((a: number, b: number): number => b - a);
+  const ranks: Map<number, number> = new Map<number, number>();
+  for (let i = 0; i < values.length; i++) {
+    if (!ranks.has(values[i])) {
+      ranks.set(values[i], i);
+    }
+  }
+  return ranks;
+}
+
+function sortVideos(items: Track[], mode: string): Track[] {
+  const sorted: Track[] = items.slice();
+  if (mode === '最新') {
+    return sorted.sort((a: Track, b: Track): number => b.pubdate - a.pubdate);
+  }
+  if (mode === '点赞' || mode === '收藏') {
+    return sorted.sort((a: Track, b: Track): number => {
+      const diff: number = mode === '点赞'
+        ? (b.likeCount ?? -1) - (a.likeCount ?? -1) : (b.favoriteCount ?? -1) - (a.favoriteCount ?? -1);
+      return diff || b.pubdate - a.pubdate;
+    });
+  }
+  const dates: Map<number, number> = videoRanks(items, true);
+  const likes: Map<number, number> = videoRanks(items, false);
+  const score = (t: Track): number => (dates.get(t.pubdate) ?? items.length)
+    + (likes.get(t.likeCount ?? -1) ?? items.length);
+  return sorted.sort((a: Track, b: Track): number => score(a) - score(b) || b.pubdate - a.pubdate);
+}
 
 function mapSearch(item: SearchResultItem): Track {
   return buildTrack({
@@ -124,6 +154,8 @@ function mapSearch(item: SearchResultItem): Track {
     // B 站搜索接口时长三形态（"mm:ss" / "hh:mm:ss" / 纯秒数）与 parseDurationText 逐值等价
     duration: parseDurationText(String(item.duration ?? '')),
     playCount: item.play,
+    likeCount: item.like,
+    favoriteCount: item.favorites,
     pubdate: item.pubdate ?? 0
   });
 }
@@ -211,7 +243,8 @@ export struct SearchPage {
   // 整表换源；翻页 push 时 LazyForEach 只重建可视区，代价可控。
   private resultSource: ArrayDataSource<Track> = new ArrayDataSource<Track>([]);
   private resultPairs: PairDataSource<Track> = new PairDataSource<Track>(this.resultSource);
-  @State loading: boolean = false;
+  @State pendingTabs: string[] = [];
+  @State failedTabs: string[] = [];
   /** 是否已执行过一次搜索：用于区分「还没搜」和「搜了但没结果」，避免空态文案误导。 */
   @State searched: boolean = false;
   /** 诊断用实例号（aboutToAppear 分配） */
@@ -369,6 +402,9 @@ export struct SearchPage {
    * 分页签独立展示独立分页；新搜索与清空回初始页都重置回 'video'。
    */
   @State resultTab: string = 'video';
+  @State videoSort: string = '综合';
+  @State userSort: string = '综合';
+  @State playlistSort: string = '综合';
   /** UP 结果已加载到第几页 / 共几页（0 表示未知，允许先试一页，与视频同口径） */
   private userPage: number = 1;
   private userTotalPages: number = 0;
@@ -409,22 +445,97 @@ export struct SearchPage {
    * 初始赋值不触发 @Watch，会话恢复场景由 syncAllListSources（aboutToAppear）兜底。
    */
   private onListSourceChanged(propName: string): void {
+    // 保留接口顺序与原分页游标，所有已加载页作为一个整体排序。
     if (propName === 'results') {
-      this.resultSource.reload(this.results);
+      this.resultSource.reload(sortVideos(this.results, this.videoSort));
       this.resultPairs.sync();
     } else if (propName === 'userResults') {
-      this.userSource.reload(this.userResults);
+      const users: UserSearchResult[] = this.userResults.slice();
+      if (this.userSort !== '综合') {
+        users.sort((a: UserSearchResult, b: UserSearchResult): number =>
+          this.userSort === '粉丝' ? b.fans - a.fans : b.videos - a.videos);
+      }
+      this.userSource.reload(users);
     } else if (propName === 'playlistResults') {
-      this.playlistSource.reload(this.playlistResults);
+      const lists: NeteasePlaylistSummary[] = this.playlistResults.slice();
+      if (this.playlistSort !== '综合') {
+        lists.sort((a: NeteasePlaylistSummary, b: NeteasePlaylistSummary): number => {
+          if (this.playlistSort === '收藏') {
+            return (b.bookCount ?? -1) - (a.bookCount ?? -1);
+          }
+          return this.playlistSort === '播放' ? b.playCount - a.playCount : b.trackCount - a.trackCount;
+        });
+      }
+      this.playlistSource.reload(lists);
     }
   }
 
-  /** 初值同步（@Watch 不触发初始赋值）：会话恢复的搜索结果等在挂载时补一次 */
   private syncAllListSources(): void {
-    this.resultSource.reload(this.results);
-    this.resultPairs.sync();
-    this.userSource.reload(this.userResults);
-    this.playlistSource.reload(this.playlistResults);
+    this.onListSourceChanged('results');
+    this.onListSourceChanged('userResults');
+    this.onListSourceChanged('playlistResults');
+  }
+
+  private interactionText(track: Track): string {
+    if (this.videoSort === '最新') {
+      return '';
+    }
+    const favorites: boolean = this.videoSort === '收藏';
+    const count: number | undefined = favorites ? track.favoriteCount : track.likeCount;
+    if (count === undefined) {
+      return '';
+    }
+    const value: string = count >= 10000 ? `${(count / 10000).toFixed(1)}万` : String(count);
+    return value + (favorites ? ' 收藏' : ' 赞');
+  }
+
+  private sortOptions(): string[] {
+    if (this.resultTab === 'video') {
+      return ['综合', '最新', '点赞', '收藏'];
+    }
+    return this.resultTab === 'up' ? ['综合', '粉丝', '投稿'] : ['综合', '收藏', '播放', '曲数'];
+  }
+
+  private currentSort(): string {
+    return this.resultTab === 'video' ? this.videoSort : (this.resultTab === 'up' ? this.userSort : this.playlistSort);
+  }
+
+  private selectSort(mode: string): void {
+    if (this.resultTab === 'video') {
+      this.videoSort = mode;
+      this.onListSourceChanged('results');
+    } else if (this.resultTab === 'up') {
+      this.userSort = mode;
+      this.onListSourceChanged('userResults');
+    } else {
+      this.playlistSort = mode;
+      this.onListSourceChanged('playlistResults');
+    }
+    this.resetResultScroll();
+    if (this.resultTab === 'video' && (mode === '点赞' || mode === '收藏') && this.results.length > 0 &&
+      this.results.every((t: Track): boolean => (mode === '点赞' ? t.likeCount : t.favoriteCount) === undefined)) {
+      this.toast('暂未获取到互动数据，先按最新显示', 1800);
+    }
+  }
+
+  @Builder
+  private SortRow() {
+    Row({ space: 8 }) {
+      ForEach(this.sortOptions(), (mode: string): void => {
+        Button(mode, { type: ButtonType.Capsule })
+          .padding({ left: 12, right: 12 })
+          .height(32)
+          .responseRegion({ x: 0, y: -4, width: '100%', height: 40 })
+          .fontSize(13)
+          .fontWeight(this.currentSort() === mode ? FontWeight.Medium : FontWeight.Normal)
+          .backgroundColor(this.currentSort() === mode ? this.themePrimary : $r('sys.color.background_secondary'))
+          .fontColor(this.currentSort() === mode ? this.themeOn : $r('sys.color.font_secondary'))
+          .accessibilityText(mode + (this.currentSort() === mode ? '，已选中' : '排序'))
+          .onClick((): void => { this.selectSort(mode); })
+      }, (mode: string): string => mode)
+    }
+    .padding({ left: 16, right: 16, top: 4, bottom: 8 })
+    .width('100%')
   }
 
   /**
@@ -442,10 +553,11 @@ export struct SearchPage {
     this.keyword = '';
     this.results = [];
     this.userResults = [];
+    this.playlistResults = [];
     this.searchKeyword = '';
     this.searched = false;
-    // 骨架屏在场时清空必须一并复位，否则 SearchStateArea 永远走 loading 分支
-    this.loading = false;
+    this.pendingTabs = [];
+    this.failedTabs = [];
     this.refreshing = false;
     this.loadingMore = false;
     this.searchPage = 1;
@@ -564,7 +676,9 @@ export struct SearchPage {
     // 转场落定后按 id 再补一次 requestFocus（入口式搜索框的「进页即搜」承接）。
     this.focusFallbackTimer = setTimeout((): void => {
       this.focusFallbackTimer = -1;
-      this.getUIContext().getFocusController().requestFocus('searchSubPageInput');
+      if (!this.searched) {
+        this.getUIContext().getFocusController().requestFocus('searchSubPageInput');
+      }
     }, SEARCH_FOCUS_FALLBACK_MS);
   }
 
@@ -691,41 +805,45 @@ export struct SearchPage {
    *
    * 竞态保护：searchSeq 作废制对三条请求**各自独立**生效 —— 任一响应返回
    * 时号对不上（用户已清空 / 重新搜索 / 下拉刷新）就整体丢弃。
-   * `loading` 等三部分**都落定**才复位（pending 计数归零）：骨架屏盖住整个
-   * 合并搜索过程，不闪「视频先到、UP 后到」的中间态。
-   * UP / 歌单部分失败只记日志不打断：视频结果仍然可用，任一配角缺席不该以
-   * 「搜索失败」的姿态打断用户（风控对三类接口的宽严程度不同）。
+   * 各页签独立显示首屏、空态或重试入口，慢请求不遮挡已返回的结果。
    */
-  private doSearch(): void {
+  private doSearch(tab: string = 'video'): void {
     const kw: string = this.keyword.trim();
     if (!kw) {
       this.toast('请输入搜索关键词', 1500);
       return;
     }
+    this.getUIContext().getFocusController().clearFocus();
     const seq: number = ++this.searchSeq;
     console.info(`[Search] doSearch id=${this.pageId} kw=${kw} seq=${seq}`);
-    // 新搜索回「视频」页签（B 站官方同款：新搜索回默认结果页）
-    this.resultTab = 'video';
-    this.loading = true;
+    // 正常搜索默认显示视频。重试时保留所选页签。
+    this.resultTab = tab;
+    this.videoSort = '综合';
+    this.userSort = '综合';
+    this.playlistSort = '综合';
+    this.results = [];
+    this.searchKeyword = kw;
+    this.searchTotalPages = 0;
+    this.userResults = [];
+    this.playlistResults = [];
+    this.searched = true;
+    this.refreshing = false;
+    this.loadingMore = false;
+    this.userLoadingMore = false;
+    this.playlistLoadingMore = false;
+    this.pendingTabs = ['video', 'up', 'playlist'];
+    this.failedTabs = [];
+    this.resetResultScroll();
     // 先记历史再发请求：被风控 / 断网导致搜不出结果时，这次搜索同样算「搜过」，
     // 否则用户会遇到「明明搜过却不在历史里」。
     this.history = SearchHistoryStore.addSearchHistory(kw);
-    let pending: number = 3;
-    let videoFailed: boolean = false;
-    const settlePart = (): void => {
-      pending--;
-      if (pending === 0 && seq === this.searchSeq) {
-        this.loading = false;
-        // 三类都空且视频没失败才提示「没搜到」：视频失败有自己的报错 toast，
-        // UP / 歌单单独缺席不构成「没搜到」（网易云与 B 站风控互不相干）。
-        if (this.results.length === 0 && this.userResults.length === 0
-          && this.playlistResults.length === 0 && !videoFailed) {
-          this.toast('没有搜索到结果，请换个关键词或稍后再试', 2000);
-        }
+    const settlePart = (tab: string): void => {
+      if (seq === this.searchSeq) {
+        this.pendingTabs = this.pendingTabs.filter((name: string): boolean => name !== tab);
       }
     };
     // ── 视频部分：主结果（Track 列表，分页 / 网格 / 两列都渲染它）──
-    BilibiliApi.searchVideo(kw, 1, SEARCH_PAGE_SIZE)
+    BilibiliApi.searchWithStats(kw, 1, SEARCH_PAGE_SIZE)
       .then((resp: BilibiliApi.SearchResponse): void => {
         // 已有更新的搜索在途（或已完成）：旧响应整体丢弃，不覆盖新结果
         if (seq !== this.searchSeq) {
@@ -735,8 +853,6 @@ export struct SearchPage {
         this.searchKeyword = kw;
         this.searchPage = 1;
         this.searchTotalPages = resp.numPages > 0 ? resp.numPages : 0;
-        this.searched = true;
-        this.resetResultScroll();
         SearchStateHolder.save(kw, this.results);
         console.info(`[Search] video done id=${this.pageId} n=${this.results.length} searched=${this.searched}`);
       })
@@ -745,13 +861,11 @@ export struct SearchPage {
         if (seq !== this.searchSeq) {
           return;
         }
-        videoFailed = true;
-        this.searched = true;
+        this.failedTabs.push('video');
         console.error(`doSearch video failed: ${JSON.stringify(e)}`);
-        this.toast('搜索失败，请检查网络或登录态', 2000);
       })
       .then((): void => {
-        settlePart();
+        settlePart('video');
       });
     // ── UP 主部分：「UP主」页签数据（第一页，翻页状态在此重置）──
     BilibiliApi.searchUser(kw, 1, USER_PAGE_SIZE)
@@ -768,10 +882,11 @@ export struct SearchPage {
         if (seq !== this.searchSeq) {
           return;
         }
+        this.failedTabs.push('up');
         console.error(`doSearch user failed: ${JSON.stringify(e)}`);
       })
       .then((): void => {
-        settlePart();
+        settlePart('up');
       });
     // ── 歌单部分：「歌单」页签数据（网易云第一页，游标在此重置）──
     searchNeteasePlaylists(kw, NETEASE_SEARCH_PAGE_SIZE, 0)
@@ -788,10 +903,11 @@ export struct SearchPage {
         if (seq !== this.searchSeq) {
           return;
         }
+        this.failedTabs.push('playlist');
         console.error(`doSearch playlist failed: ${JSON.stringify(e)}`);
       })
       .then((): void => {
-        settlePart();
+        settlePart('playlist');
       });
   }
 
@@ -810,20 +926,28 @@ export struct SearchPage {
       this.toast('还没有搜索内容', 1200);
       return;
     }
+    if (this.pendingTabs.length > 0) {
+      this.refreshing = false;
+      return;
+    }
     const seq: number = ++this.searchSeq;
+    this.loadingMore = false;
+    this.userLoadingMore = false;
+    this.playlistLoadingMore = false;
     let pending: number = 3;
     const settlePart = (): void => {
       pending--;
-      if (pending === 0) {
+      if (pending === 0 && seq === this.searchSeq) {
         this.refreshing = false;
       }
     };
-    BilibiliApi.searchVideo(kw, 1, SEARCH_PAGE_SIZE)
+    BilibiliApi.searchWithStats(kw, 1, SEARCH_PAGE_SIZE)
       .then((resp: BilibiliApi.SearchResponse): void => {
         if (seq !== this.searchSeq) {
           return;
         }
         const list: Track[] = (resp.result || []).map(mapSearch);
+        this.failedTabs = this.failedTabs.filter((name: string): boolean => name !== 'video');
         this.results = list;
         this.searchPage = 1;
         this.searchTotalPages = resp.numPages > 0 ? resp.numPages : 0;
@@ -846,6 +970,7 @@ export struct SearchPage {
           return;
         }
         // 刷新整表换源：UP 翻页状态回到第一页
+        this.failedTabs = this.failedTabs.filter((name: string): boolean => name !== 'up');
         this.userResults = resp.result || [];
         this.userPage = 1;
         this.userTotalPages = resp.numPages > 0 ? resp.numPages : 0;
@@ -865,6 +990,7 @@ export struct SearchPage {
           return;
         }
         // 刷新整表换源：歌单游标归零重置
+        this.failedTabs = this.failedTabs.filter((name: string): boolean => name !== 'playlist');
         this.playlistResults = r.playlists;
         this.playlistOffset = r.playlists.length;
         this.playlistTotal = r.total;
@@ -941,25 +1067,24 @@ export struct SearchPage {
    * 否则短列表在首帧布局时就会连环触发，一口气把后面几页全拉下来。
    */
   private onReachEnd(): void {
-    if (this.refreshing || this.loadingMore || this.loading || this.userLoadingMore
-      || this.playlistLoadingMore) {
+    if (!this.searched || this.refreshing || this.pendingTabs.includes(this.resultTab)) {
       return;
     }
     // UP 页签：自己的翻页链路（空页 ≠ 到底、seq 竞态见 loadMoreUsers）
     if (this.resultTab === 'up') {
-      if (this.userHasMore()) {
+      if (!this.userLoadingMore && this.userHasMore()) {
         this.loadMoreUsers();
       }
       return;
     }
     // 歌单页签：网易云 offset 游标翻页（空页收口见 loadMoreNeteasePlaylists）
     if (this.resultTab === 'playlist') {
-      if (this.playlistHasMore()) {
+      if (!this.playlistLoadingMore && this.playlistHasMore()) {
         this.loadMoreNeteasePlaylists();
       }
       return;
     }
-    if (!this.hasMore()) {
+    if (this.loadingMore || !this.hasMore()) {
       return;
     }
     this.loadMoreSearch();
@@ -977,7 +1102,7 @@ export struct SearchPage {
     const seq: number = this.searchSeq;
     try {
       const next: number = this.searchPage + 1;
-      const resp: BilibiliApi.SearchResponse = await BilibiliApi.searchVideo(kw, next, SEARCH_PAGE_SIZE);
+      const resp: BilibiliApi.SearchResponse = await BilibiliApi.searchWithStats(kw, next, SEARCH_PAGE_SIZE);
       if (seq !== this.searchSeq) {
         return;
       }
@@ -991,6 +1116,7 @@ export struct SearchPage {
       }
       this.searchPage = next;
       // 按 id 去重后增量 push：翻页时 B 站可能把同一条挪位置，不去重会重复。
+      const merged: Track[] = this.results.slice();
       const seen: Set<string> = new Set<string>();
       for (let i = 0; i < this.results.length; i++) {
         seen.add(this.results[i].id);
@@ -999,9 +1125,10 @@ export struct SearchPage {
         const t: Track = list[i];
         if (!seen.has(t.id)) {
           seen.add(t.id);
-          this.results.push(t);
+          merged.push(t);
         }
       }
+      this.results = merged;
       SearchStateHolder.save(kw, this.results);
       if (resp.numPages > 0) {
         this.searchTotalPages = resp.numPages;
@@ -1013,7 +1140,9 @@ export struct SearchPage {
       console.error(`loadMoreSearch failed: ${JSON.stringify(e)}`);
       this.toast('加载更多失败，请稍后再试', 1800);
     } finally {
-      this.loadingMore = false;
+      if (seq === this.searchSeq) {
+        this.loadingMore = false;
+      }
     }
   }
 
@@ -1061,6 +1190,7 @@ export struct SearchPage {
       this.userPage = next;
       // 按 mid 去重后增量 push：翻页时 B 站可能把同一条挪位置，不去重会重复
       // （push 触发 @Watch → userSource 整表 reload，LazyForEach 只重建可视区）。
+      const merged: UserSearchResult[] = this.userResults.slice();
       const seen: Set<string> = new Set<string>();
       for (let i = 0; i < this.userResults.length; i++) {
         seen.add(String(this.userResults[i].mid));
@@ -1070,9 +1200,10 @@ export struct SearchPage {
         const key: string = String(u.mid);
         if (!seen.has(key)) {
           seen.add(key);
-          this.userResults.push(u);
+          merged.push(u);
         }
       }
+      this.userResults = merged;
       if (resp.numPages > 0) {
         this.userTotalPages = resp.numPages;
       }
@@ -1083,7 +1214,9 @@ export struct SearchPage {
       console.error(`loadMoreUsers failed: ${JSON.stringify(e)}`);
       this.toast('加载更多失败，请稍后重试', 1800);
     } finally {
-      this.userLoadingMore = false;
+      if (seq === this.searchSeq) {
+        this.userLoadingMore = false;
+      }
     }
   }
 
@@ -1128,6 +1261,7 @@ export struct SearchPage {
       }
       // 按 id 去重后增量 push（接口翻页偶发跨页重复；push 触发 @Watch →
       // playlistSource 整表 reload，LazyForEach 只重建可视区）
+      const merged: NeteasePlaylistSummary[] = this.playlistResults.slice();
       const seen: Set<string> = new Set<string>();
       for (let i = 0; i < this.playlistResults.length; i++) {
         seen.add(this.playlistResults[i].id);
@@ -1136,9 +1270,10 @@ export struct SearchPage {
         const p: NeteasePlaylistSummary = r.playlists[i];
         if (!seen.has(p.id)) {
           seen.add(p.id);
-          this.playlistResults.push(p);
+          merged.push(p);
         }
       }
+      this.playlistResults = merged;
       this.playlistOffset = nextOffset + r.playlists.length;
       if (r.total > 0) {
         this.playlistTotal = r.total;
@@ -1150,44 +1285,21 @@ export struct SearchPage {
       console.error(`loadMoreNeteasePlaylists failed: ${JSON.stringify(e)}`);
       this.toast('加载更多失败，请稍后重试', 1800);
     } finally {
-      this.playlistLoadingMore = false;
+      if (seq === this.searchSeq) {
+        this.playlistLoadingMore = false;
+      }
     }
   }
 
-  /**
-   * 加载中 / 空态的统一展示区。
-   * 加载中：骨架屏（形状贴合 TrackItem 的 40 圆头像 + 两条文字条，纯静态占位），
-   * 占位形状对齐内容布局，加载完成内容「落位」不跳。
-   * 空态：区分「还没搜」和「搜了但没结果」（视频与 UP 主都空才算没结果，
-   * 换词建议）。
-   * 还没搜：常用搜索词区（CommonWordsSection）常驻初始页，其下方叠
-   * 页签区（HistorySection：最近搜索 / B 站热搜；无历史时只剩热搜页签，
-   * 所以不以历史非空作渲染闸门）。
-   */
+  /** 未提交搜索时展示常用词和历史记录。 */
   @Builder
   SearchStateArea(): void {
-    if (this.loading) {
-      this.SkeletonArea()
-    } else if (!this.hasAnyResult()) {
-      if (!this.searched) {
-        // height('100%')：外层 Column 高度确定（整屏），本列占满整高 →
-        // 兄弟 Refresh(layoutWeight) 分到剩余 0 高。初始态结果列表为空、
-        // 下拉骨架闸门要求 hasAnyResult()，Refresh 塌缩无功能损失；
-        // 换来下方 HistorySection 能经 layoutWeight 链铺满到屏幕底部
-        // （最近搜索/热搜需延伸到安全区）。
-        Column() {
-          this.CommonWordsSection()
-          this.HistorySection()
-        }
-        .height('100%')
-      } else {
-        Column() {
-          Text('没有找到相关内容，换个关键词试试')
-            .fontSize(16)
-            .fontColor($r('app.color.text_secondary'))
-        }
-        .margin({ top: this.listStartOffset() + 48 })
+    if (!this.searched) {
+      Column() {
+        this.CommonWordsSection()
+        this.HistorySection()
       }
+      .height('100%')
     }
   }
 
@@ -1203,8 +1315,7 @@ export struct SearchPage {
       }, (_i: number): string => `sk_${_i}`)
     }
     .width('100%')
-    // 内容列不再整体 padding top（列表穿透需要），骨架区自己补内容起始让位
-    .padding({ top: this.listStartOffset() })
+    .hitTestBehavior(HitTestMode.None)
   }
 
   /**
@@ -1243,7 +1354,7 @@ export struct SearchPage {
       Blank()
         .layoutWeight(1)
       // 当前页签结果数：翻页后增长，直观反馈「还能翻」
-      Text(this.resultTab === 'video'
+      Text(this.pendingTabs.includes(this.resultTab) ? '搜索中…' : this.failedTabs.includes(this.resultTab) ? '' : this.resultTab === 'video'
         ? `${this.results.length} 个`
         : (this.resultTab === 'up'
           ? `${this.userResults.length} 个`
@@ -1345,6 +1456,7 @@ export struct SearchPage {
             Row() {
               TrackCard({
                 track: pair.first,
+                heardText: this.interactionText(pair.first),
                 onPlay: (tr: Track): void => {
                   // 先查后分流：多 P 合集跳合集详情页，单曲回落直接播放
                   //（utils/CollectionNavigator，viewCache 命中零开销）
@@ -1360,6 +1472,7 @@ export struct SearchPage {
               if (pair.second !== null) {
                 TrackCard({
                   track: pair.second,
+                  heardText: this.interactionText(pair.second),
                   onPlay: (tr: Track): void => {
                   // 先查后分流：多 P 合集跳合集详情页，单曲回落直接播放
                   //（utils/CollectionNavigator，viewCache 命中零开销）
@@ -1391,6 +1504,7 @@ export struct SearchPage {
             Row() {
               TrackItem({
                 track: pair.first,
+                heardText: this.interactionText(pair.first),
                 entranceIndex: pIndex * 2,
                 onPlay: (tr: Track): void => {
                   // 先查后分流：多 P 合集跳合集详情页，单曲回落直接播放
@@ -1402,6 +1516,7 @@ export struct SearchPage {
               if (pair.second !== null) {
                 TrackItem({
                   track: pair.second,
+                  heardText: this.interactionText(pair.second),
                   entranceIndex: pIndex * 2 + 1,
                   onPlay: (tr: Track): void => {
                   // 先查后分流：多 P 合集跳合集详情页，单曲回落直接播放
@@ -1427,6 +1542,7 @@ export struct SearchPage {
           ListItem() {
             TrackItem({
               track: t,
+              heardText: this.interactionText(t),
               entranceIndex: index,
                 onPlay: (tr: Track): void => {
                   // 先查后分流：多 P 合集跳合集详情页，单曲回落直接播放
@@ -1622,6 +1738,10 @@ export struct SearchPage {
   /** 「⋯」标准菜单项（bindMenu + MenuElement 数组） */
   private trackMenuItems(track: Track): MenuElement[] {
     return [
+      {
+        value: '下一首播放',
+        action: (): void => { this.player.queueNext(track); }
+      },
       {
         value: '加入队列',
         action: (): void => {
@@ -2464,20 +2584,30 @@ export struct SearchPage {
                 .height(this.listStartOffset())
               }
 
-              // 结果页签分段行（「视频 | UP主」+ 当前页签计数）：搜出内容
-              // （视频或 UP 主任一非空）才出现；整屏骨架（loading）与整页
-              // 空态由 SearchStateArea 接管，不与本行叠出。
-              if (!this.loading && this.searched && this.hasAnyResult()) {
+              if (this.searched) {
                 ListItem() {
-                  this.ResultTabBar()
+                  Column() {
+                    this.ResultTabBar()
+                    this.SortRow()
+                  }
                 }
               }
 
-              // 三页签共用一个 List（滚动容器 / 下拉刷新 / 顶栏模糊联动全部
-              // 复用），条目区按 resultTab 条件渲染；切换即换源并归位
-              // （switchResultTab）。空页签在页签内占位说明，三类都空由
-              // SearchStateArea 整页空态接管。
-              if (this.resultTab === 'video') {
+              if (this.pendingTabs.includes(this.resultTab)) {
+                ListItem() {
+                  this.SkeletonArea()
+                }
+              } else if (this.failedTabs.includes(this.resultTab)) {
+                ListItem() {
+                  Column({ space: 8 }) {
+                    Text('暂时没有加载成功').fontSize(14).fontColor($r('app.color.text_secondary'))
+                    Button('重新搜索').height(40).fontSize(14)
+                      .backgroundColor(this.themePrimary).fontColor(this.themeOn)
+                      .onClick((): void => { this.doSearch(this.resultTab); })
+                  }
+                  .width('100%').padding({ top: 36 })
+                }
+              } else if (this.searched && this.resultTab === 'video') {
                 if (this.results.length === 0) {
                   // 视频页签空态：另一页签有内容时才有本占位
                   ListItem() {
@@ -2492,7 +2622,7 @@ export struct SearchPage {
                 }
               } else if (this.resultTab === 'up') {
                 this.UpTabContent()
-              } else {
+              } else if (this.searched) {
                 this.PlaylistTabContent()
               }
             }

@@ -143,7 +143,7 @@ export class NeteasePlayChain {
     this.missStreak = 0;
     this.riskStreak = 0;
     this.chainedBvids.clear();
-    this.lastMatchAt = Date.now();
+    this.lastMatchAt = 0;
     // 首曲向前扫描：无音源 / 异常跳过继续（跳过串按 CHAIN_MATCH_GAP_MS 节流），
     // 连续 CHAIN_MISS_BREAKER 首未命中熔断止损；撞风控退避 CHAIN_RISK_BACKOFF_MS
     // 重试同首，连续 CHAIN_RISK_MAX_STREAK 次仍风控即停 —— 容错语义与
@@ -206,7 +206,11 @@ export class NeteasePlayChain {
       this.active = true;
       this.chainedBvids.add(track.bvid);
       this.player.setQueue([track]);
-      this.player.playNow(track);
+      if (next.rank) {
+        this.player.playTrack(track);
+      } else {
+        this.player.playNow(track);
+      }
       this.log(`连播开始「${next.title}」`);
       // 首曲落定即起渐进填充循环（不并入本 Promise：页面 CTA loading 只等首曲）。
       // 不依赖 playNow 乐观写 store 触发监听 —— 在播曲目恰好同曲时监听不触发，
@@ -273,17 +277,24 @@ export class NeteasePlayChain {
     this.prematching = true;
     try {
       while (this.active && this.cursor + 1 < this.songs.length) {
+        const seq: number = this.startSeq;
         const next: ExternalSong = this.songs[this.cursor + 1];
         // 节流：距上次请求不足间隔则补足。等待期间可能被 cancel（用户点播 /
         // 清队列），醒来先查 active 再继续，不向死链发请求。
         await this.waitMatchGap();
-        if (!this.active) {
-          return;
+        if (!this.active || seq !== this.startSeq) {
+          continue;
         }
         let track: Track | null = null;
         try {
           track = await matchSongForPlayback(next);
+          if (!this.active || seq !== this.startSeq) {
+            continue;
+          }
         } catch (e) {
+          if (!this.active || seq !== this.startSeq) {
+            continue;
+          }
           if (ImportTaskManager.isRiskError(e)) {
             this.riskStreak++;
             if (this.riskStreak >= CHAIN_RISK_MAX_STREAK) {
@@ -332,6 +343,9 @@ export class NeteasePlayChain {
           return;
         }
         continue;
+      }
+      if (!this.active) {
+        return;
       }
       // 列表素材备完：收链（active=false 后 listener 空转），跳过数一次性报
       this.cancel();

@@ -399,6 +399,17 @@ export class DownloadManager {
     return fresh.length;
   }
 
+  // 离线切歌只遍历一次下载表，避免为队列里的每一首歌重扫所有任务。
+  completedIds(): Set<string> {
+    const ids: Set<string> = new Set<string>();
+    this.tasks.forEach((task: DownloadTask): void => {
+      if (task.status === DownloadStatus.COMPLETED && task.localFilePath) {
+        ids.add(task.musicId);
+      }
+    });
+    return ids;
+  }
+
   /**
    * 同步查询「该曲目是否已下载完成」（本地优先播放）：
    * 命中返回本地文件路径，否则空串。

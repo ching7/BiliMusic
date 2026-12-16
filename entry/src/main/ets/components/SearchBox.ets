@@ -23,6 +23,8 @@ import { ACTION_ROW_H } from '../common/constants/InteractionConstants';
 export struct SearchBox {
   /** 显示文本：宿主页 @State 为唯一数据源，@Prop 单向回流驱动 TextInput */
   @Prop keyword: string = '';
+  // 常驻于播放列表时先让用户浏览，点输入框再弹键盘。
+  autoFocus: boolean = true;
   /** × 清除按钮可见条件：宿主页按自家状态计算（词非空 / 远程态非空） */
   @Prop clearVisible: boolean = false;
   /** 远程搜索在途：右侧 × 换成加载指示（仅远程搜索页 —— UP 主页传） */
@@ -52,7 +54,7 @@ export struct SearchBox {
         // 右侧让位给框内 × / 加载指示：文字滚动到最右时不被图标盖住
         .padding({ left: 14, right: 36 })
         // 自动聚焦：搜索态条件挂载即聚焦弹键盘（§3.4「自动 focus 并弹键盘」）
-        .defaultFocus(true)
+        .defaultFocus(this.autoFocus)
         // 回车键 = 键盘「搜索」键：可见搜索按钮的替代（§4.2）
         .enterKeyType(EnterKeyType.Search)
         .onChange((v: string): void => {
@@ -78,6 +80,8 @@ export struct SearchBox {
         .width(24)
         .height(24)
         .margin({ right: 8 })
+        .accessibilityText('清空搜索')
+        .responseRegion({ x: -8, y: -8, width: 40, height: 40 })
         .onClick((): void => {
           this.onClear();
         })

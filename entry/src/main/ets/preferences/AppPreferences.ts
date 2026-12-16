@@ -235,7 +235,6 @@ function getSettings(): AppSettings {
       floatLyricEnabled: stored?.floatLyricEnabled ?? DEFAULT_APP_SETTINGS.floatLyricEnabled,
       floatLyricLocked: stored?.floatLyricLocked ?? DEFAULT_APP_SETTINGS.floatLyricLocked,
       floatLyricEntryEnabled: stored?.floatLyricEntryEnabled ?? DEFAULT_APP_SETTINGS.floatLyricEntryEnabled,
-      showDiaryTab: stored?.showDiaryTab ?? DEFAULT_APP_SETTINGS.showDiaryTab,
       showSettingsTab: stored?.showSettingsTab ?? DEFAULT_APP_SETTINGS.showSettingsTab,
       showHomeCards: stored?.showHomeCards ?? DEFAULT_APP_SETTINGS.showHomeCards,
       fontScale: normalizeFontScale(stored?.fontScale)
@@ -305,7 +304,6 @@ function copyAppSettings(s: AppSettings): AppSettings {
     floatLyricEnabled: s.floatLyricEnabled,
     floatLyricLocked: s.floatLyricLocked,
     floatLyricEntryEnabled: s.floatLyricEntryEnabled,
-    showDiaryTab: s.showDiaryTab,
     showSettingsTab: s.showSettingsTab,
     showHomeCards: s.showHomeCards,
     fontScale: s.fontScale

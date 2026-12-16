@@ -59,6 +59,18 @@ function cleanSeg(raw: string): string {
   return s.replace(/\s+/g, ' ').trim();
 }
 
+/** 小尺寸播放器优先显示歌名。只去掉明确的音质前缀，保留版本、标点和原文。 */
+export function compactPlaybackTitle(raw: string): string {
+  const title: string = raw.trim();
+  // 只把前缀转成标准字符参与匹配，避免标题里的 𝐇𝐢-𝐑𝐞𝐬 等花体绕过识别。
+  const compact: string = title.replace(/^[【\[]([^】\]]+)[】\]]\s*[丨｜|·:：-]?\s*/, (prefix: string, tag: string): string => {
+    const quality: string = tag.normalize('NFKC').replace(/\s+/g, '');
+    return /^(?:hi-?res|flac|无损|高品质|高音质|超清|杜比)(?:无损|音质|音乐|音频|全景声|立体声)*$/i.test(quality) ? '' : prefix;
+  });
+  const song: RegExpMatchArray | null = compact.match(/^《([^《》]+)》(?:\s*[-—|丨｜]\s*[^《》]+)?$/);
+  return song?.[1]?.trim() || compact || title;
+}
+
 export function cleanTitle(raw: string): string {
   if (!raw) {
     return '';

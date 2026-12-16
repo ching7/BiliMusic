@@ -35,6 +35,7 @@ import { notifyCloudSyncDataChanged } from './CloudSyncHooks';
 export interface PlaySession {
   /** 曲目 id（= Track.id；B 站视频为 bvid，音乐中心为音乐 id） */
   trackId: string;
+  category?: string;
   /** 歌名（结算落库用快照，榜单展示不依赖曲库仍在） */
   title: string;
   /** UP 主名（Track.artist 同源；upMid 为空时也作为聚合回落键） */
@@ -67,6 +68,7 @@ const MIN_SESSION_MS: number = 1000;
 /** 落盘单行的解析目标（JSON.parse 的一次性收口） */
 interface PersistedSessionLine {
   trackId: string;
+  category?: string;
   title: string;
   artist: string;
   upMid: string;
@@ -184,6 +186,7 @@ async function loadMonth(monthKey: string): Promise<PlaySession[]> {
         && typeof parsed.ms === 'number') {
         loaded.push({
           trackId: parsed.trackId,
+          category: typeof parsed.category === 'string' ? parsed.category : undefined,
           title: typeof parsed.title === 'string' ? parsed.title : '',
           artist: typeof parsed.artist === 'string' ? parsed.artist : '',
           upMid: typeof parsed.upMid === 'string' ? parsed.upMid : '',
@@ -288,6 +291,7 @@ export async function mergeBackupSessions(rawSessions: PlaySession[]): Promise<S
     }
     valid.push({
       trackId: raw.trackId,
+      category: typeof raw.category === 'string' ? raw.category : undefined,
       title: typeof raw.title === 'string' ? raw.title : '',
       artist: typeof raw.artist === 'string' ? raw.artist : '',
       upMid: typeof raw.upMid === 'string' ? raw.upMid : '',
