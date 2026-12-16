@@ -23,14 +23,14 @@ import { Track } from '../model/MusicModels';
 
 /** 缓存条目：一个内容 tab 的整表曲目 + 落盘时间 */
 export interface HomeFeedCacheEntry {
-  /** 内容 tab（'recommend' / 'ranking' / 'center'） */
+  /** 内容 tab（'songs' / 'ranking' / 'center'） */
   tab: string;
   tracks: Track[];
   cachedAtMs: number;
 }
 
 /** 合法 tab 白名单（与 HomePage 的 STORE_SEARCH_TAB 三值一致，也防 tab 拼进意外文件名） */
-const HOME_FEED_TABS: string[] = ['recommend', 'ranking', 'center'];
+const HOME_FEED_TABS: string[] = ['songs', 'ranking', 'center'];
 
 /** 缓存目录（EntryAbility 在 loadIndexPage 前同步初始化） */
 let cacheDir: string = '';

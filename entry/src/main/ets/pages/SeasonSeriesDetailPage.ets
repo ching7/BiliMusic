@@ -312,6 +312,10 @@ export struct SeasonSeriesDetailPage {
   private trackMenuItems(track: Track): MenuElement[] {
     return [
       {
+        value: '下一首播放',
+        action: (): void => { this.player.queueNext(track); }
+      },
+      {
         value: '加入队列',
         action: (): void => {
           this.player.addToQueue(track);

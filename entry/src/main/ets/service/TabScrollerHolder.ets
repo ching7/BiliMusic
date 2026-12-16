@@ -20,8 +20,7 @@
 export class TabScrollerHolder {
   /** 设置页列表控制器（SettingsPage 的 List 直挂此实例；根 HdsNavigation 绑定它驱动顶栏滚动模糊） */
   static settings: Scroller = new Scroller();
-  /** 拾音页滚动控制器（ListenDiaryPage 的 Scroll 直挂此实例；根栏绑定它驱动顶栏滚动模糊） */
-  static diary: Scroller = new Scroller();
+  static queue: Scroller = new Scroller();
 
   // ---- 下载页顶栏动作（DownloadsPage 注册；DownloadsTabBar 调用） ----
   /** 「选择 / 完成」切换（进出多选模式，同时清空选区） */

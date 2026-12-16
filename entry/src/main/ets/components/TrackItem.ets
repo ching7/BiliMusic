@@ -481,7 +481,7 @@ export struct TrackItem {
       // 防误弹菜单。
       // 无障碍：图形字符读屏念不出来，必须补描述动作的文字
       Row() {
-        SymbolGlyph($r('sys.symbol.more'))
+        SymbolGlyph($r('sys.symbol.ellipsis_circle'))
           .fontSize(20)
           .fontColor([$r('app.color.text_secondary')])
       }

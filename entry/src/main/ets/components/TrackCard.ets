@@ -150,12 +150,13 @@ export struct TrackCard {
         // 多选模式下隐藏（Visibility.None 不占布局）：勾选圈接管这个角落，
         // 防误弹菜单。
         Row() {
-          SymbolGlyph($r('sys.symbol.more'))
+          SymbolGlyph($r('sys.symbol.ellipsis_circle'))
             .fontSize(16)
             .fontColor([Color.White])
         }
         .width(CARD_MORE_HIT)
         .height(CARD_MORE_HIT)
+        .responseRegion({ x: -4, y: -4, width: CARD_MORE_HIT + 8, height: CARD_MORE_HIT + 8 })
         .borderRadius(CARD_MORE_HIT / 2)
         .backgroundColor('rgba(0, 0, 0, 0.35)')
         .justifyContent(FlexAlign.Center)

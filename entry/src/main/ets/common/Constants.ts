@@ -481,14 +481,6 @@ export const STORE_HOT_MATCHING_INDEX: string = 'hotChartMatchingIndex';
 export const STORE_MINI_BAR_AUTO_EXPAND: string = 'miniBarAutoExpandOn';
 
 /**
- * 拾音页签显隐镜像（AppSettings.showDiaryTab 的运行时镜像）：
- * EntryAbility 启动首发（loadContent 前）、外观设置切换时重发，
- * Index @StorageProp + @Watch 订阅 —— false 时底部导航不渲染拾音页签
- * （HdsTabs 条件渲染 TabContent + 逻辑/物理下标重锚），听歌记录不受影响。
- */
-export const STORE_SHOW_DIARY_TAB: string = 'showDiaryTabOn';
-
-/**
  * 设置页签显隐镜像（AppSettings.showSettingsTab 的运行时镜像）：
  * EntryAbility 启动首发（loadContent 前）、外观设置切换与首页长按恢复时重发，
  * Index @StorageProp + @Watch 订阅 —— false 时底部导航不渲染设置页签；
@@ -497,7 +489,7 @@ export const STORE_SHOW_DIARY_TAB: string = 'showDiaryTabOn';
 export const STORE_SHOW_SETTINGS_TAB: string = 'showSettingsTabOn';
 
 /**
- * 首页快捷卡显隐镜像（AppSettings.showHomeCards 的运行时镜像）：
+ * 首页播放卡显隐镜像（AppSettings.showHomeCards 的运行时镜像）：
  * EntryAbility 启动首发（loadContent 前）、外观设置切换时重发，
  * HomePage @StorageProp + @Watch 订阅 —— false 时首页不渲染快捷卡行，
  * chips 触栏翻转阈值同步收缩。
@@ -817,12 +809,8 @@ export const STORE_SEARCH_TAB: string = 'searchTab';
 export const STORE_HOME_SEARCH_ENTRY_ACTIVE: string = 'homeSearchEntryActive';
 
 /**
- * 首页 chip 条在场状态（boolean，HomePage 写、Index 标题栏读）：
- * 列表偏移 < HomePage 的 HOME_TABS_FLIP_VP（分类 chip 条顶缘尚未触及导航栏底）
- * 时 true —— Index 标题栏显示「BiliMusic」标题；滚到/越过阈值（chip 条上移到
- * 导航栏）后 false —— 标题 200ms 淡出、三个分类 tab 图标淡入固定在导航栏
- * （与 STORE_HOME_SEARCH_ENTRY_ACTIVE 同一套滚动翻转镜像机制）。
- * HomePage 只在状态翻转时写（onDidScroll 每帧回调，不翻转零开销）。
+ * 首页分类行是否可见。HomePage 在跨越 tabsFlipVp() 时更新，
+ * Index 在分类行滚出后显示当前分类名称和下拉菜单。
  */
 export const STORE_HOME_CHIPS_ACTIVE: string = 'homeChipsActive';
 
@@ -1033,8 +1021,7 @@ export const PREF_FAV_TWOWAY_PUSH_QUEUE: string = 'bilimusic_fav_twoway_push_que
 
 /**
  * 首页快捷卡行「歌单卡」的持久化 id 列表（`string[]`，见 service/HomeCardStore.ts）。
- * 存加入首页的歌单 id（加入顺序即卡行显示顺序），上限 9 个
- * （快捷卡行共 10 卡 = 最近播放 1 + 歌单 9）。
+ * 按加入顺序保存「自选歌单」里的歌单 id，上限 9 个。
  * 写入 / 读取：service/HomeCardStore.ts（歌单列表 ⋯ 菜单「加入首页 / 移出首页」）；
  * 消费：HomePage 快捷卡行（HomeQuickCards）。
  */

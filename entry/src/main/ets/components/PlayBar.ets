@@ -74,7 +74,7 @@
 
 import { Track, BAR_LAYOUT_HORIZONTAL, BAR_LAYOUT_VERTICAL, PLAYER_CLOSE_STYLE_SLIDE } from '../model/MusicModels';
 import { MusicPlayer } from '../player/MusicPlayer';
-import { toThumbUrl } from '../utils/TextUtil';
+import { compactPlaybackTitle, toThumbUrl } from '../utils/TextUtil';
 import { CoverImage } from './CoverImage';
 import {
   STORE_CURRENT_TRACK,
@@ -486,7 +486,8 @@ export struct PlayBar {
       // 歌名 / 歌手同规则：播放中超长文本跑马灯滚动（TextOverflow.Marquee），
       // 暂停 / 未播放回省略号截断（Ellipsis 静态显示开头）。
       Column() {
-        Text(this.currentTrack !== null ? this.currentTrack.title : '')
+        Text(compactPlaybackTitle(this.currentTrack?.title ?? ''))
+          .accessibilityText(this.currentTrack?.title ?? '')
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .fontColor($r('sys.color.font_primary'))
@@ -507,6 +508,8 @@ export struct PlayBar {
         SymbolGlyph(this.isPlaying ? $r('sys.symbol.pause_round_triangle_fill') : $r('sys.symbol.play_round_triangle_fill'))
           .fontSize(PLAY_ICON_SIZE)
           .fontColor([$r('sys.color.icon_primary')])
+          .accessibilityText(this.isPlaying ? '暂停' : '播放')
+          .responseRegion({ x: -5, y: -6, width: PLAY_ICON_SIZE + 10, height: PLAY_ICON_SIZE + 12 })
           .scale({ x: this.miniPlayScale, y: this.miniPlayScale })
           .onClick((): void => {
             this.player.togglePlay();

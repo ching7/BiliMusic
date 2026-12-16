@@ -34,8 +34,13 @@ import {
   fetchNeteasePlaylist,
   matchSongForPlayback
 } from '../service/PlaylistImporter';
+import { DIGITAL_WEEK, KPOP_WEEK, CachedWeek, localWeek, refreshWeek } from '../api/CircleChart';
+import { chartPairs, fetchBiliChart } from '../api/BiliChart';
+import { common } from '@kit.AbilityKit';
+import { Track } from '../model/MusicModels';
+import { sleep } from '../utils/AsyncUtil';
 import { NeteasePlayChain } from '../service/NeteasePlayChain';
-import { NeteasePlaylistRouteParam, NavRouteParamReader } from '../service/NavRouteParams';
+import { SearchRouteParam, NeteasePlaylistRouteParam, NavRouteParamReader } from '../service/NavRouteParams';
 import { NavStackHolder } from '../service/NavStackHolder';
 import { MusicPlayer } from '../player/MusicPlayer';
 import { showAppToast } from '../components/AppToast';
@@ -89,10 +94,12 @@ function filterSongsByKeyword(songs: ExternalSong[], keyword: string): ExternalS
   if (kw.length === 0) {
     return [];
   }
+  const words: string[] = kw.normalize('NFKC').split(/\s+/);
   const out: ExternalSong[] = [];
   for (let i = 0; i < songs.length; i++) {
     const s: ExternalSong = songs[i];
-    if (s.title.toLowerCase().indexOf(kw) >= 0 || s.artist.toLowerCase().indexOf(kw) >= 0) {
+    const text: string = (s.title + ' ' + s.artist).normalize('NFKC').toLowerCase();
+    if (words.every((word: string): boolean => text.includes(word))) {
       out.push(s);
     }
   }
@@ -117,8 +124,15 @@ export struct NeteasePlaylistPage {
   @State loadFailed: boolean = false;
   /** 歌单详情（拉到后常驻，导入 / 点播 / 连播共用） */
   @State external: ExternalPlaylist | null = null;
-  /** 正在匹配播放的行下标（-1 = 空闲；单飞互斥，防 B 站搜索风控） */
-  @State matchingIndex: number = -1;
+  /** 直接保存点中的歌曲，筛选后的列表下标与原榜位不同。 */
+  @State matchingSong: ExternalSong | null = null;
+  @State matchedRanks: number[] = [];
+  @State missingRanks: number[] = [];
+  @State updating: boolean = false;
+  private visibleStart: number = 0;
+  private previewBusy: boolean = false;
+  private disposed: boolean = false;
+  private weekId: string = '';
 
   /**
    * 头部区实测高（vp，bottomBuilder 内层根节点 onAreaChange 回写）。
@@ -177,6 +191,9 @@ export struct NeteasePlaylistPage {
     if (param !== null) {
       this.playlistId = param.playlistId;
       this.fallbackName = param.name;
+      if (this.isChart() && chartPairs['韩语'].includes(param.name)) {
+        this.weekId = param.name === chartPairs['韩语'][0] ? DIGITAL_WEEK : KPOP_WEEK;
+      }
       this.fallbackCover = param.coverUrl;
     } else {
       this.loadFailed = true;
@@ -186,10 +203,87 @@ export struct NeteasePlaylistPage {
   }
 
   aboutToDisappear(): void {
+    this.disposed = true;
     // 搜索过滤防抖定时器：销毁前清理，防回调打进已销毁实例。
     if (this.filterDebounceTimer >= 0) {
       clearTimeout(this.filterDebounceTimer);
       this.filterDebounceTimer = -1;
+    }
+  }
+
+  private isChart(): boolean {
+    return this.playlistId.startsWith('chart:');
+  }
+
+  private isCircle(): boolean {
+    return this.weekId.length > 0;
+  }
+
+  private async updateWeek(manual: boolean): Promise<void> {
+    if (this.updating) {
+      return;
+    }
+    this.updating = true;
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.Context;
+      const chart: ExternalPlaylist = await refreshWeek(this.weekId, ctx);
+      if (this.disposed) {
+        return;
+      }
+      // 自动更新只写本地缓存，防止滚动或点歌过程中突然换榜。
+      if (manual && chart.sourceLabel !== this.external?.sourceLabel) {
+        this.external = chart;
+        this.matchedRanks = [];
+        this.missingRanks = [];
+        this.clearSearch();
+        this.scroller.scrollEdge(Edge.Top);
+        showAppToast('周榜已更新', 1600);
+      } else if (manual) {
+        showAppToast('已经是最新一期', 1600);
+      } else if (chart.sourceLabel !== this.external?.sourceLabel) {
+        showAppToast('已下载新一期，下次打开时显示', 2000);
+      }
+    } catch (e) {
+      if (manual && !this.disposed) {
+        showAppToast('更新失败，保留本地周榜', 1800);
+      }
+    } finally {
+      this.updating = false;
+    }
+  }
+
+  private async previewVisible(): Promise<void> {
+    if (!this.isCircle() || this.previewBusy || this.disposed || this.loading || this.loadFailed) {
+      return;
+    }
+    this.previewBusy = true;
+    try {
+      await sleep(400);
+      while (!this.disposed && !this.playAllPending && !this.matchingSong &&
+        !NeteasePlayChain.getInstance().isActive()) {
+        const visible: ExternalSong[] = this.activeSource().slice(this.visibleStart, this.visibleStart + 8);
+        const next: ExternalSong | undefined = visible.find((s: ExternalSong): boolean =>
+          !!s.rank && !s.track && !this.missingRanks.includes(s.rank));
+        if (!next || !next.rank) {
+          break;
+        }
+        const list: ExternalPlaylist | null = this.external;
+        const track: Track | null = await matchSongForPlayback(next);
+        if (this.disposed || list !== this.external) {
+          continue;
+        }
+        if (track) {
+          next.track = track;
+          this.matchedRanks.push(next.rank);
+        } else {
+          this.missingRanks.push(next.rank);
+        }
+        await sleep(1800);
+      }
+    } catch (e) {
+      // 网络故障不标记为无音源，仍可点击重试。
+    } finally {
+      this.previewBusy = false;
     }
   }
 
@@ -200,8 +294,20 @@ export struct NeteasePlaylistPage {
     this.loading = true;
     this.loadFailed = false;
     try {
-      const ext: ExternalPlaylist = await fetchNeteasePlaylist(this.playlistId);
-      this.external = ext;
+      if (this.isCircle()) {
+        const ctx = this.getUIContext().getHostContext() as common.Context;
+        const week: CachedWeek = await localWeek(this.weekId, ctx);
+        this.external = week.chart;
+        this.matchedRanks = week.chart.songs.filter((s: ExternalSong): boolean => !!s.track)
+          .map((s: ExternalSong): number => s.rank ?? 0);
+        if (week.expires <= Date.now()) {
+          this.updateWeek(false);
+        }
+      } else if (this.isChart()) {
+        this.external = await fetchBiliChart(this.fallbackName);
+      } else {
+        this.external = await fetchNeteasePlaylist(this.playlistId);
+      }
       // 歌单换新同步刷新过滤结果与列表（搜索中重拉 = 对新曲目重新过滤）
       this.applyLocalFilter();
     } catch (e) {
@@ -210,6 +316,7 @@ export struct NeteasePlaylistPage {
       this.loadFailed = true;
     } finally {
       this.loading = false;
+      this.previewVisible();
     }
   }
 
@@ -237,6 +344,12 @@ export struct NeteasePlaylistPage {
 
   /** 头部元信息行：曲目数 + 来源（加载中 / 空单只显来源） */
   private metaText(): string {
+    if (this.isChart()) {
+      if (!this.isCircle() && !this.external) {
+        return 'B站音乐';
+      }
+      return this.external ? this.external.sourceLabel + ' · ' + this.songCount() + ' 首' : 'Circle Chart';
+    }
     return this.songCount() > 0
       ? `共 ${this.songCount()} 首 · 来自网易云音乐`
       : '来自网易云音乐';
@@ -248,7 +361,14 @@ export struct NeteasePlaylistPage {
     if (song.artist.length > 0) {
       parts.push(song.artist);
     }
-    if (song.durationSec > 0) {
+    if (this.isCircle() && this.matchedRanks.includes(song.rank ?? 0) && song.track) {
+      if (song.track.artist && song.track.artist !== song.artist) {
+        parts.push('UP ' + song.track.artist);
+      }
+      if (song.track.duration > 0) {
+        parts.push(formatDurationText(song.track.duration));
+      }
+    } else if (song.durationSec > 0) {
       parts.push(formatDurationText(song.durationSec));
     }
     return parts.join(' · ');
@@ -270,6 +390,8 @@ export struct NeteasePlaylistPage {
     const ext: ExternalPlaylist | null = this.external;
     this.filteredSongs = ext !== null ? filterSongsByKeyword(ext.songs, this.searchKeyword) : [];
     this.songSource.reload(this.activeSource());
+    this.visibleStart = 0;
+    this.previewVisible();
   }
 
   /**
@@ -317,30 +439,46 @@ export struct NeteasePlaylistPage {
    * 单曲意图；链内 bvid 判定也会自动断，这里提前断避免匹配间隙竞态）。
    * 单飞互斥：匹配中再点直接忽略。
    */
-  private async playSongAt(index: number): Promise<void> {
-    if (this.matchingIndex >= 0 || this.loading || this.loadFailed) {
+  private async playSong(song: ExternalSong): Promise<void> {
+    if (this.matchingSong !== null || this.playAllPending || this.loading || this.loadFailed) {
+      return;
+    }
+    if (song.rank && this.missingRanks.includes(song.rank)) {
+      NavStackHolder.push('Search', new SearchRouteParam(song.title + ' ' + song.artist));
       return;
     }
     NeteasePlayChain.getInstance().cancel();
-    const ext: ExternalPlaylist | null = this.external;
-    if (ext === null || index < 0 || index >= ext.songs.length) {
-      return;
-    }
-    const song: ExternalSong = ext.songs[index];
-    this.matchingIndex = index;
+    const revision: number = MusicPlayer.getInstance().commandRevision;
+    this.matchingSong = song;
     try {
-      const track = await matchSongForPlayback(song);
-      if (track === null) {
+      const track: Track | null = await matchSongForPlayback(song);
+      if (this.disposed || revision !== MusicPlayer.getInstance().commandRevision) {
+        return;
+      }
+      if (!track && song.rank) {
+        this.missingRanks.push(song.rank);
+        showAppToast('没有匹配到音源，再点一次可去 B 站搜索', 2200);
+      } else if (track === null) {
         showAppToast('没找到可播放的 B 站音源，可导入歌单后手动匹配', 2600);
       } else {
-        MusicPlayer.getInstance().playNow(track);
+        if (this.isChart()) {
+          song.track = track;
+          if (this.isCircle() && song.rank && !this.matchedRanks.includes(song.rank)) {
+            this.matchedRanks.push(song.rank);
+          }
+          const player: MusicPlayer = MusicPlayer.getInstance();
+          player.addToQueue(track);
+          player.playTrack(track);
+        } else {
+          MusicPlayer.getInstance().playNow(track);
+        }
       }
     } catch (e) {
       const detail: string = e instanceof Error ? e.message : JSON.stringify(e);
       console.error(`netease playlist play match failed: ${detail}`);
       showAppToast('匹配失败，请稍后再试', 2200);
     } finally {
-      this.matchingIndex = -1;
+      this.matchingSong = null;
     }
   }
 
@@ -353,11 +491,28 @@ export struct NeteasePlaylistPage {
       return;
     }
     const ext: ExternalPlaylist | null = this.external;
-    if (ext === null || ext.songs.length === 0) {
+    if (ext === null || ext.songs.length === 0 || this.matchingSong !== null) {
+      return;
+    }
+    if (this.isChart() && !this.isCircle()) {
+      const tracks: Track[] = [];
+      for (const item of ext.songs) {
+        if (item.track?.bvid) {
+          tracks.push(item.track);
+        }
+      }
+      NeteasePlayChain.getInstance().cancel();
+      MusicPlayer.getInstance().playAll(tracks);
+      return;
+    }
+    const songs: ExternalSong[] = ext.songs.filter((s: ExternalSong): boolean =>
+      !s.rank || !this.missingRanks.includes(s.rank));
+    if (songs.length === 0) {
+      showAppToast('暂未找到对应的 B 站音源', 1800);
       return;
     }
     this.playAllPending = true;
-    NeteasePlayChain.getInstance().start(ext.songs)
+    NeteasePlayChain.getInstance().start(songs)
       .then((): void => {
         this.playAllPending = false;
       })
@@ -390,6 +545,12 @@ export struct NeteasePlaylistPage {
     const items: MenuElement[] = [];
     if (this.external === null || this.songCount() === 0) {
       return items;
+    }
+    if (this.isCircle()) {
+      items.push({
+        value: this.updating ? '正在更新周榜' : '更新官方周榜',
+        action: (): void => { this.updateWeek(true); }
+      });
     }
     items.push({
       value: '导入本地歌单',
@@ -437,24 +598,43 @@ export struct NeteasePlaylistPage {
   NeteaseHeader() {
     Column() {
       Row() {
-        CoverImage({
-          url: this.headerCover(),
-          imgWidth: 96,
-          imgHeight: 96,
-          imgRadius: 12,
-          altText: this.headerName()
-        })
+        if (this.isCircle()) {
+          Stack() {
+            Circle({ width: 98, height: 98 }).fill(Color.Transparent).stroke('#25FFFFFF').strokeWidth(14)
+              .translate({ x: 20, y: -23 })
+            Circle({ width: 66, height: 66 }).fill(Color.Transparent).stroke('#42FFFFFF').strokeWidth(1)
+              .translate({ x: 20, y: -23 })
+            Column({ space: 3 }) {
+              Text(this.weekId === KPOP_WEEK ? 'K-POP' : 'KR')
+                .fontSize(21).fontWeight(FontWeight.Bold).fontColor(Color.White)
+              Text('WEEKLY').fontSize(9).letterSpacing(1.5).fontColor('#E6FFFFFF')
+            }
+            .alignItems(HorizontalAlign.Start)
+            .position({ x: 10, y: 32 })
+          }
+          .width(80).height(80).borderRadius(12).clip(true)
+          .backgroundColor(this.weekId === KPOP_WEEK ? '#7532B5' : '#2355AF')
+          .accessibilityLevel('no')
+        } else {
+          CoverImage({
+            url: this.headerCover(),
+            imgWidth: 96,
+            imgHeight: 96,
+            imgRadius: 12,
+            altText: this.headerName()
+          })
+        }
         Column() {
           Text(this.headerName().length > 0 ? this.headerName() : '网易云歌单')
-            .fontSize(28)
+            .fontSize(this.isChart() ? 22 : 28)
             .fontWeight(FontWeight.Bold)
             .fontColor($r('app.color.text_primary'))
             .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
           Text(this.metaText())
-            .fontSize(13)
+            .fontSize(this.isCircle() ? 12 : 13)
             .fontColor($r('app.color.text_secondary'))
-            .maxLines(1)
+            .maxLines(this.isChart() ? 2 : 1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .margin({ top: 6 })
         }
@@ -463,7 +643,7 @@ export struct NeteasePlaylistPage {
         .alignItems(HorizontalAlign.Start)
       }
       .width('100%')
-      .alignItems(VerticalAlign.Top)
+      .alignItems(this.isCircle() ? VerticalAlign.Center : VerticalAlign.Top)
 
       // 操作行两层（PlaylistDetail 三层去多选）：Stack 固定高 36 内两态条件
       // 渲染 + OPACITY 交叉淡出（SEARCH_MODE_MS）—— 退场节点脱离布局由
@@ -665,7 +845,7 @@ export struct NeteasePlaylistPage {
   @Builder
   failedBody() {
     Column() {
-      Text('歌单拉取失败')
+      Text(this.isChart() ? '暂时无法获取榜单' : '歌单拉取失败')
         .fontSize(15)
         .fontColor($r('app.color.text_secondary'))
       Text('网络不佳或该歌单已失效，可稍后重试')
@@ -762,7 +942,7 @@ export struct NeteasePlaylistPage {
                     (song: ExternalSong, index: number): void => {
                       ListItem() {
                         Row({ space: 12 }) {
-                          Text(`${index + 1}`)
+                          Text(String(song.rank ?? (index + 1)))
                             .fontSize(13)
                             .fontColor($r('app.color.text_tertiary'))
                             .width(24)
@@ -787,27 +967,34 @@ export struct NeteasePlaylistPage {
                           .layoutWeight(1)
                           .alignItems(HorizontalAlign.Start)
 
-                          // 行尾不放常驻播放键（整行点按即播）：仅匹配中的行
-                          // 在行尾给 LoadingProgress 反馈，其余行尾留白。
-                          if (this.matchingIndex === index) {
+                          // 周榜提示匹配状态，主题榜显示排序依据。
+                          if (this.matchingSong && this.matchingSong.title === song.title &&
+                            this.matchingSong.artist === song.artist) {
                             LoadingProgress()
                               .width(18)
                               .height(18)
                               .color(this.themePrimary)
+                          } else if (this.isCircle()) {
+                            Text(this.missingRanks.includes(song.rank ?? 0) ? '去搜索' :
+                              (song.track || this.matchedRanks.includes(song.rank ?? 0) ? 'B站已匹配' : '待匹配'))
+                              .fontSize(11)
+                              .fontColor(this.missingRanks.includes(song.rank ?? 0) ? this.themePrimary :
+                                $r('app.color.text_secondary'))
+                          } else if (song.track && song.track.playCount > 0) {
+                            Text((song.track.playCount >= 10000 ?
+                              (song.track.playCount / 10000).toFixed(1) + '万' : String(song.track.playCount)) + '播放')
+                              .fontSize(11).fontColor($r('app.color.text_secondary'))
                           }
                         }
                         .width('100%')
-                        .padding({ top: 12, bottom: 12 })
+                        .padding({ top: 12, bottom: 12, left: 8, right: 18 })
                         .alignItems(VerticalAlign.Center)
                         .onClick((): void => {
-                          this.playSongAt(index);
+                          this.playSong(song);
                         })
                       }
                     },
-                    // key 用 title|artist|durationSec 业务复合键（ExternalSong
-                    // 无接口 id），不带下标 —— 头部增删 / 过滤换表时未变行
-                    // 按 key 复用，不再全行失效。
-                    (song: ExternalSong): string => `${song.title}|${song.artist}|${song.durationSec}`
+                    (song: ExternalSong): string => String(song.rank ?? '') + '|' + song.title + '|' + song.artist + '|' + song.durationSec
                   )
                   // 搜索状态行（关键词激活时常驻）：命中 N 首给计数，
                   // 0 命中给人话提示（PlaylistDetail 同口径）。
@@ -822,7 +1009,8 @@ export struct NeteasePlaylistPage {
                   }
                   ListItem() {
                     SectionFooter({
-                      noteText: '点歌与播放全部会实时匹配 B 站音源播放；⋯ 菜单可导入本地歌单收藏连播'
+                      noteText: this.isChart() && !this.isCircle() ? '歌曲来自 B 站，可在右上角菜单导入本地歌单' :
+                        '播放时使用 B 站音源，连播会跳过未匹配的歌曲'
                     })
                   }
                 }
@@ -836,7 +1024,11 @@ export struct NeteasePlaylistPage {
             .onDidScroll((scrollOffset: number, scrollState: ScrollState): void => {
               this.syncTopBlurProgress();
             })
+            .onScrollIndex((start: number): void => {
+              this.visibleStart = Math.max(0, start - 1);
+            })
             .onScrollStop((): void => {
+              this.previewVisible();
               this.syncTopBlurProgress();
             })
           }

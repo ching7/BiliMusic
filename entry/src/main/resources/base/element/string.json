@@ -1,6 +1,10 @@
 {
   "string": [
     {
+      "name": "permission_moment_location",
+      "value": "为「此刻听」查询当地天气。华为天气不可用时，仅向万象数据发送城市名"
+    },
+    {
       "name": "module_desc",
       "value": "BiliMusic 鸿蒙手机端"
     },
@@ -10,7 +14,7 @@
     },
     {
       "name": "EntryAbility_label",
-      "value": "BiliMusic"
+      "value": "BiliMusic HiCar"
     },
     {
       "name": "permission_bg_reason",

@@ -282,6 +282,9 @@ export struct SettingsPage {
     if (key === 'cloud') {
       return this.valueCloudSync;
     }
+    if (key === 'diary') {
+      return '听歌记录与统计';
+    }
     if (key === 'playback') {
       return this.valuePlayback;
     }
@@ -712,6 +715,11 @@ export struct SettingsPage {
           }
           ListItem() {
             InsetCard() {
+              this.SettingEntryRow('拾音', $r('sys.symbol.waveform_path_ecg_heart'),
+                'diary', ENTRY_ACTION_PAGE, (): void => {
+                  this.pushPage('ListenDiary');
+                })
+              CardDivider()
               this.SettingEntryRow('播放设置', $r('sys.symbol.play_fill'),
                 'playback', ENTRY_ACTION_PAGE, (): void => {
                   this.pushPage('PlaybackSettings');

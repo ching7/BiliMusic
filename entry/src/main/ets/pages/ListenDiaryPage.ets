@@ -1,5 +1,5 @@
 /**
- * 拾音页（一级页签「拾音」，占 Index 的 2 号页签位；旧名「听歌日记」）。
+ * 拾音详情。
  *
  * 本机听歌行为的私人数据报告，按 日/周/月/年 翻阅：
  * 上面是情绪（Hero 封面 + 一句话）→ 中间是事实（四个数字 + 节奏柱状图）
@@ -7,8 +7,7 @@
  *
  * 数据链：MusicPlayer 四结算点 → PlaySessionStore（月分片 jsonl）→
  * querySessions 全量缓存页内 → ListenDiaryStats.computeDiaryReport 派生一屏。
- * ⚠️ 冷启动纪律：全量会话查询门控到「拾音页签首次激活」（loadStatsOnce），
- * 不裸跑在启动路径上。
+ * 页面显示时加载统计，离开后暂停刷新。
  *
  * 设计依据 design/听歌日记-页面设计方案.md：
  *   · 字号只用 24/20/18/16/13/11；品牌色只落 4 处（分段选中 / 柱状图 /
@@ -21,16 +20,11 @@
  *     往期空 = 内容降透明度 60% + 居中提示（仍可翻页）；
  *     会话日志未覆盖 = KPI 显示 —（「没统计到」≠「没听」）。
  *
- * 页面骨架（一级页签）：Scroll 挂 TabScrollerHolder.diary（Index 根栏
- * bindToScrollable 联动滚动模糊）+ 自绘顶栏渐变模糊层；顶部占位
- * safeTop + NAV_TITLE_BAR_HEIGHT 让内容从根栏材质下方穿过。
- * 内容区用 Scroll（区块异构无需复用回收；底部避让用内层 padding ——
- * Scroll 没有 List 的 contentEndOffset）。
+ * 从首页听歌摘要和设置进入，详情页按需加载。
  */
 
 import {
   CONTENT_END_OFFSET,
-  STORE_ACTIVE_TAB,
   STORE_SAFE_BOTTOM,
   STORE_SAFE_TOP,
   STORE_SESSION_REV,
@@ -43,12 +37,16 @@ import {
 } from '../common/Constants';
 import { NAV_TITLE_BAR_HEIGHT } from '../utils/NavTitleStyle';
 import { BreakpointConstants } from '../common/constants/BreakpointConstants';
-import { TabScrollerHolder } from '../service/TabScrollerHolder';
+import { HdsNavDestination } from '@kit.UIDesignKit';
+import { HdsTitleBarStyle } from '../utils/HdsTitleBarStyle';
+import { NavTitleRow } from '../components/NavTitleRow';
+import { BarNarrowShell } from '../components/BarNarrowShell';
+import { handleSubPageBackPress } from '../utils/SubPageBackPress';
 import { TopGradientBlurOverlay, TopBlurProgressUpdater } from '../components/TopGradientBlurOverlay';
 import { MaterialTokens } from '../common/style/MaterialTokens';
 import { CoverImage } from '../components/CoverImage';
 import { NavStackHolder } from '../service/NavStackHolder';
-import { UpSpaceRouteParam, DiaryNewFacesRouteParam, SearchRouteParam } from '../service/NavRouteParams';
+import { NavRouteParamReader, UpSpaceRouteParam, DiaryNewFacesRouteParam, SearchRouteParam } from '../service/NavRouteParams';
 import { querySessions, PlaySession } from '../service/PlaySessionStore';
 import { getTagsForBatch } from '../service/VideoTagStore';
 import {
@@ -76,9 +74,6 @@ import { curves } from '@kit.ArkUI';
 const DIARY_PERIODS: DiaryPeriod[] = [
   DiaryPeriod.Day, DiaryPeriod.Week, DiaryPeriod.Month, DiaryPeriod.Year
 ];
-
-/** 拾音页签下标（与 Index 的 TAB_DIARY 同值；模块私有常量跨文件不可引用） */
-const DIARY_TAB_INDEX: number = 2;
 
 /** 均值虚线的短横条槽数（每槽 2.5% 宽 × 40 = 全宽） */
 const DASH_SEGMENTS: number[] = [];
@@ -171,8 +166,7 @@ export struct ListenDiaryPage {
   @State loopMenuTrackId: string = '';
   /** 长按松手误触守卫：LongPressGesture 触发后松手内置 click 仍会 fire，首击吞掉 */
   private suppressNextClick: boolean = false;
-  /** 内容滚动控制器：滚动模糊与 HDS bindToScrollable 共用（直挂 TabScrollerHolder.diary 唯一真源，身份恒定） */
-  private diaryScroller: Scroller = TabScrollerHolder.diary;
+  private diaryScroller: Scroller = new Scroller();
   /** 自绘顶栏渐变模糊层进度更新器（命令式驱动） */
   private topBlurUpdater: TopBlurProgressUpdater = new TopBlurProgressUpdater();
   /** 全量会话缓存（进入页面时一次取全，周期切换不重读盘） */
@@ -181,20 +175,7 @@ export struct ListenDiaryPage {
   private loadSeq: number = 0;
   /** 标签云异步刷新序号（防并发：旧周期标签晚到不覆盖新周期，同 loadSeq 口径） */
   private tagCloudSeq: number = 0;
-  /** 全量会话查询已执行标记（冷启动门控，只跑一次） */
-  private statsLoaded: boolean = false;
-  /**
-   * 当前活动页签（Index 受控写穿 AppStorage）：冷启动门控的触发信号 ——
-   * 拾音页签首次激活（activeTab 首次变为 2）才执行全量会话查询，
-   * 避免查询裸跑在启动路径上拖冷启动。
-   */
-  @StorageLink(STORE_ACTIVE_TAB) @Watch('onTabActivated') activeTab: number = 0;
-  /**
-   * 播放会话 rev（PlaySessionStore.appendSession 落库递增）：
-   * 快照过期信号 —— 与 loadedSessionRev 不等 = historySessions 已落后于
-   * 最新会话，该重查刷新。@Watch 在「切回页签」与「停留页签期间继续播歌」
-   * 两种场景都覆盖（TabContent 常驻，任何页签下都会触发）。
-   */
+  @State visible: boolean = false;
   @StorageProp(STORE_SESSION_REV) @Watch('onSessionRevChanged') sessionRev: number = 0;
   /** 已加载快照对应的 rev（-1 = 尚未加载；≠ sessionRev = 快照过期） */
   private loadedSessionRev: number = -1;
@@ -207,39 +188,20 @@ export struct ListenDiaryPage {
   }
 
   aboutToAppear(): void {
+    if (NavRouteParamReader.opensToday(NavStackHolder.stack)) {
+      this.period = DiaryPeriod.Day;
+      this.report = computeDiaryReport(this.period, this.anchorMs, []);
+    }
     this.syncTopBlurProgress();
-    this.loadStatsOnce();
   }
 
   aboutToDisappear(): void {
-    // 防御性收尾：清实时刷新去抖定时器（TabContent 常驻实际不触发，
-    // 组件销毁重建的极端场景下避免悬空回调）。
+    this.loadSeq++;
+    this.tagCloudSeq++;
     if (this.reloadDebounceId >= 0) {
       clearTimeout(this.reloadDebounceId);
       this.reloadDebounceId = -1;
     }
-  }
-
-  /**
-   * 冷启动门控：**第一次**全量会话查询只在拾音页签**首次激活**时执行一次。
-   * TabContent 常驻（Index 静态 import），aboutToAppear 落在启动路径上——
-   * 裸跑 querySessions 会读盘 + 全量解析，拖冷启动。
-   * 两条入口全覆盖：aboutToAppear 直调覆盖「挂载时已是拾音页签」
-   *（@StorageLink 初值同步不触发 @Watch，如恢复上次页签的冷启动）；
-   * onTabActivated 覆盖「先挂载、后切页签」（正常点击切换路径）。
-   * 后续激活不再重查全量（statsLoaded 已置位），只经 reloadIfStale 补拉
-   * 上次加载后落库的新会话（monthCache 全内存命中，毫秒级）。
-   */
-  private loadStatsOnce(): void {
-    if (this.activeTab !== DIARY_TAB_INDEX) {
-      return;
-    }
-    if (this.statsLoaded) {
-      this.reloadIfStale();
-      return;
-    }
-    this.statsLoaded = true;
-    this.reload();
   }
 
   /**
@@ -252,27 +214,16 @@ export struct ListenDiaryPage {
     }
   }
 
-  /**
-   * 会话 rev 变化回调（@Watch）：新会话落库信号。
-   * 非拾音页签激活态直接跳过（别的页签听歌不空转聚合，切回时由
-   * onTabActivated → reloadIfStale 补刷）；激活态尾沿去抖一次重查，
-   * 去抖窗口内切走页签则放弃本次（同样留给激活回调）。
-   */
   private onSessionRevChanged(): void {
-    if (this.activeTab !== DIARY_TAB_INDEX || this.reloadDebounceId >= 0) {
+    if (!this.visible || this.reloadDebounceId >= 0) {
       return;
     }
     this.reloadDebounceId = setTimeout((): void => {
       this.reloadDebounceId = -1;
-      if (this.activeTab === DIARY_TAB_INDEX) {
+      if (this.visible) {
         this.reloadIfStale();
       }
     }, SESSION_RELOAD_DEBOUNCE_MS);
-  }
-
-  /** 页签激活回调：拾音页签冷启动门控的「后切换」入口 + 过期快照补刷（见 loadStatsOnce） */
-  private onTabActivated(): void {
-    this.loadStatsOnce();
   }
 
   /** 全量会话读回 → 首帧报告（不加动画：避免加载闪一版空态再跳变） */
@@ -753,10 +704,7 @@ export struct ListenDiaryPage {
         .index(this.heroIndex)
         .indicator(false)
         // 自动轮播：间隔 4s，末页 loop 回首页；仅拾音页签激活时启动 ——
-        // TabContent 常驻，切走页签后定时器继续跑是纯空转（activeTab 经
-        // AppStorage 写穿，切页即停/即起）；单卡无页可翻，不启动。
-        // 手动滑动会被 Swiper 挂起本轮、松手后按新 index 重新计时。
-        .autoPlay(this.activeTab === DIARY_TAB_INDEX && this.report.topTracks.length > 1)
+        .autoPlay(this.visible && this.report.topTracks.length > 1)
         .interval(HERO_AUTO_PLAY_MS)
         .loop(true)
         .onChange((i: number): void => {
@@ -1451,71 +1399,108 @@ export struct ListenDiaryPage {
     .width('100%')
   }
 
-  build() {
-    Stack() {
-      Scroll(this.diaryScroller) {
-        Column() {
-          // 顶部占位：内容从根栏材质下方穿过（safeTop + 根标题栏 56，
-          // 与 Index 根栏让位同口径）
-          Row()
-            .width('100%')
-            .height(this.safeTop + NAV_TITLE_BAR_HEIGHT)
+  @Builder
+  private diaryTitle() {
+    NavTitleRow({ title: '拾音' })
+  }
 
-          if (!this.reportReady) {
-            // 全量会话读回前画 3 个灰块骨架（分段 / Hero / KPI 行的位置占位），
-            // 避免先闪纯背景、再闪一版空态、最后跳真数据的连环闪变
-            Column() {
-              Row()
-                .width(268)
-                .height(32)
-                .borderRadius(16)
-                .backgroundColor($r('app.color.bg_divider'))
-                .margin({ top: 4 })
-              Row()
-                .width('100%')
-                .height(152)
-                .borderRadius(12)
-                .backgroundColor($r('app.color.bg_divider'))
-                .margin({ top: 12 })
-              Row()
-                .width('100%')
-                .height(24)
-                .borderRadius(8)
-                .backgroundColor($r('app.color.bg_divider'))
-                .margin({ top: 16 })
+  @Builder
+  private diaryTitleNarrow() {
+    BarNarrowShell({ bar: (): void => {
+      this.diaryTitle()
+    } })
+  }
+
+  build() {
+    HdsNavDestination() {
+      Stack() {
+        Scroll(this.diaryScroller) {
+          Column() {
+            // 顶部占位：内容从根栏材质下方穿过（safeTop + 根标题栏 56，
+            // 与 Index 根栏让位同口径）
+            Row()
+              .width('100%')
+              .height(this.safeTop + NAV_TITLE_BAR_HEIGHT)
+
+            if (!this.reportReady) {
+              // 全量会话读回前画 3 个灰块骨架（分段 / Hero / KPI 行的位置占位），
+              // 避免先闪纯背景、再闪一版空态、最后跳真数据的连环闪变
+              Column() {
+                Row()
+                  .width(268)
+                  .height(32)
+                  .borderRadius(16)
+                  .backgroundColor($r('app.color.bg_divider'))
+                  .margin({ top: 4 })
+                Row()
+                  .width('100%')
+                  .height(152)
+                  .borderRadius(12)
+                  .backgroundColor($r('app.color.bg_divider'))
+                  .margin({ top: 12 })
+                Row()
+                  .width('100%')
+                  .height(24)
+                  .borderRadius(8)
+                  .backgroundColor($r('app.color.bg_divider'))
+                  .margin({ top: 16 })
+              }
+              .width('100%')
+              .alignItems(HorizontalAlign.Start)
+            } else {
+              this.mainContent()
             }
-            .width('100%')
-            .alignItems(HorizontalAlign.Start)
-          } else {
-            this.mainContent()
           }
+          .width('100%')
+          .alignItems(HorizontalAlign.Center)
+          // Scroll 无 contentEndOffset（List 专属），底部避让用内层 padding：
+          // 悬浮页签胶囊 + 手势区（与其他页签页同口径）
+          .padding({ left: 16, right: 16, bottom: CONTENT_END_OFFSET + this.safeBottom })
         }
         .width('100%')
-        .alignItems(HorizontalAlign.Center)
-        // Scroll 无 contentEndOffset（List 专属），底部避让用内层 padding：
-        // 悬浮页签胶囊 + 手势区（与其他页签页同口径）
-        .padding({ left: 16, right: 16, bottom: CONTENT_END_OFFSET + this.safeBottom })
+        .height('100%')
+        .edgeEffect(EdgeEffect.Spring)
+        // 大屏适配：内容列收窄居中
+        .constraintSize({ maxWidth: BreakpointConstants.contentMaxWidth(this.currentBreakpoint) })
+        .onDidScroll((xOffset: number, yOffset: number): void => {
+          this.syncTopBlurProgress();
+        })
+        .onScrollStop((): void => {
+          this.syncTopBlurProgress();
+        })
+
+        // 顶栏渐变模糊层：盖 Scroll 内容之上（z 序低于 Index 根栏 HDS titleBar）
+        TopGradientBlurOverlay({
+          barHeightVp: this.safeTop + NAV_TITLE_BAR_HEIGHT,
+          updater: this.topBlurUpdater
+        })
       }
       .width('100%')
       .height('100%')
-      .edgeEffect(EdgeEffect.Spring)
-      // 大屏适配：内容列收窄居中
-      .constraintSize({ maxWidth: BreakpointConstants.contentMaxWidth(this.currentBreakpoint) })
-      .onDidScroll((xOffset: number, yOffset: number): void => {
-        this.syncTopBlurProgress();
-      })
-      .onScrollStop((): void => {
-        this.syncTopBlurProgress();
-      })
-
-      // 顶栏渐变模糊层：盖 Scroll 内容之上（z 序低于 Index 根栏 HDS titleBar）
-      TopGradientBlurOverlay({
-        barHeightVp: this.safeTop + NAV_TITLE_BAR_HEIGHT,
-        updater: this.topBlurUpdater
-      })
+      .backgroundColor($r('app.color.bg_page'))
     }
-    .width('100%')
-    .height('100%')
-    .backgroundColor($r('app.color.bg_page'))
+    .titleBar({
+      avoidLayoutSafeArea: true,
+      style: HdsTitleBarStyle.styleOptions(undefined, undefined, false),
+      content: {
+        stackBuilder: (): void => {
+          this.diaryTitleNarrow();
+        }
+      }
+    })
+    .bindToScrollable([this.diaryScroller])
+    .onShown((): void => {
+      this.visible = true;
+      this.reloadIfStale();
+    })
+    .onHidden((): void => { this.visible = false; })
+    .onBackPressed((): boolean => handleSubPageBackPress())
   }
 }
+
+@Builder
+function ListenDiaryPageBuilder() {
+  ListenDiaryPage()
+}
+
+export const ListenDiaryPageWrapped: WrappedBuilder<[]> = wrapBuilder(ListenDiaryPageBuilder);

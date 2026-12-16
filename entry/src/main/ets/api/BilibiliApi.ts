@@ -243,14 +243,20 @@ function sanitizeSearchResponse(resp: SearchResponse): SearchResponse {
 export async function searchVideo(
   keyword: string,
   page: number = 1,
-  pageSize: number = 20
+  pageSize: number = 20,
+  musicOnly: boolean = false
 ): Promise<SearchResponse> {
-  const query: string = await encodeWbi({
+  const params: Record<string, string | number> = {
     search_type: 'video',
     keyword: keyword,
     page: page,
     page_size: pageSize
-  });
+  };
+  if (musicOnly) {
+    params['tids'] = 3;
+    params['duration'] = 1;
+  }
+  const query: string = await encodeWbi(params);
   const data: BiliEnvelope<SearchResponse> = await HttpUtil.requestJson<BiliEnvelope<SearchResponse>>(
     `${BILI_API}/x/web-interface/wbi/search/type?${query}`
   );
@@ -258,6 +264,45 @@ export async function searchVideo(
     throw new BiliApiError(data.code, data.message, '/x/web-interface/wbi/search/type');
   }
   return sanitizeSearchResponse(data.data);
+}
+
+interface SearchCard {
+  stat?: { like?: number; favorite?: number; view?: number };
+  copyright?: number;
+  bvid?: string;
+}
+
+// 搜索页和播放匹配共享批量统计，普通搜索和歌词查询不增加请求。
+export async function searchWithStats(keyword: string, page: number, size: number): Promise<SearchResponse> {
+  const response: SearchResponse = await searchVideo(keyword, page, size);
+  await fillSearchStats(response.result ?? []);
+  return response;
+}
+
+export async function fillSearchStats(rows: SearchResultItem[], forPlayback: boolean = false): Promise<void> {
+  const ids: string[] = rows.filter((r: SearchResultItem): boolean => r.aid > 0 &&
+    (forPlayback ? (r.copyright === undefined || typeof r.favorites !== 'number') :
+      (typeof r.like !== 'number' || typeof r.favorites !== 'number')))
+    .map((r: SearchResultItem): string => `av${r.aid}`);
+  if (ids.length > 0) {
+    try {
+      const cards: Record<string, SearchCard> = await biliFetch<Record<string, SearchCard>>(
+        '/x/article/cards', { ids: ids.join(',') });
+      for (const row of rows) {
+        const card: SearchCard | undefined = cards[`av${row.aid}`];
+        if (card?.stat && (!card.bvid || card.bvid === row.bvid)) {
+          if (forPlayback) {
+            row.copyright = card.copyright ?? row.copyright;
+            row.play = card.stat.view ?? row.play;
+          }
+          row.like = card.stat.like ?? row.like;
+          row.favorites = card.stat.favorite ?? row.favorites;
+        }
+      }
+    } catch (e) {
+      console.warn('Search statistics unavailable, keeping search results');
+    }
+  }
 }
 
 //
@@ -2463,6 +2508,7 @@ function buildTrackSource(
   probeAppPlayUrlLoudness(detail.aid, cid);
   return {
     bvid: detail.bvid,
+    category: detail.tname,
     aid: detail.aid,
     cid: cid,
     title: title,
@@ -2479,6 +2525,7 @@ function buildTrackSource(
 }
 
 export interface PopularVideo {
+  tid?: number;
   bvid: string;
   aid: number;
   title: string;
@@ -2499,6 +2546,16 @@ export interface PopularVideo {
    * 首页筛选的关键词匹配把它并入文本域；可缺。
    */
   rcmdReason?: string;
+}
+
+/** 音乐区热门投稿，或由一首常听作品出发的相关投稿。 */
+export async function getMusicVideos(seed: string = ''): Promise<PopularVideo[]> {
+  if (seed.length > 0) {
+    return await biliFetch<PopularVideo[]>('/x/web-interface/archive/related', { bvid: seed });
+  }
+  const rank: { list: PopularVideo[] } = await biliFetch<{ list: PopularVideo[] }>(
+    '/x/web-interface/ranking/v2', { rid: 3, type: 'all' });
+  return rank.list ?? [];
 }
 
 export async function getPopularVideos(ps: number = 10, pn: number = 1): Promise<PopularVideo[]> {
@@ -2667,6 +2724,7 @@ export async function getVideoTags(bvid: string): Promise<string[]> {
 // ===== 音乐中心（music.bilibili.com 同源） =====
 
 export interface MusicCenterRelatedArchive {
+  fname?: string;
   aid: string;
   bvid: string;
   cid: string;
@@ -2723,7 +2781,26 @@ export async function getNewMusic(): Promise<MusicCenterItem[]> {
   const data: { list: MusicCenterItem[] } = await biliFetch<{ list: MusicCenterItem[] }>(
     '/x/centralization/interface/new/music'
   );
-  return data.list || [];
+  const items: MusicCenterItem[] = data.list ?? [];
+  // 新歌榜通常只有 BV 和 aid。批量补回投稿名、分区与时长，和综合榜走同一套歌曲校验。
+  const ids: string[] = items.filter((item: MusicCenterItem): boolean =>
+    !item.related_archive && !item.relatedArchive && !!item.aid && !!item.bvid)
+    .map((item: MusicCenterItem): string => 'av' + item.aid);
+  if (ids.length === 0) {
+    return items;
+  }
+  const cards: Record<string, PopularVideo> = await biliFetch<Record<string, PopularVideo>>(
+    '/x/article/cards', { ids: ids.join(',') });
+  for (const item of items) {
+    const card: PopularVideo | undefined = cards['av' + item.aid];
+    if (card && card.bvid === item.bvid && !item.related_archive && !item.relatedArchive) {
+      item.related_archive = {
+        aid: item.aid, bvid: item.bvid, cid: '', cover: card.pic,
+        title: card.title, fname: card.tname, duration: card.duration
+      };
+    }
+  }
+  return items;
 }
 
 export interface FavoriteFolder {

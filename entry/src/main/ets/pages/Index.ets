@@ -97,7 +97,9 @@ import { BusinessError } from '@ohos.base';
 import { Track, AppSettings, BAR_LAYOUT_HORIZONTAL, BAR_LAYOUT_VERTICAL } from '../model/MusicModels';
 import { HomePage } from './HomePage';
 import { PlaylistsPage } from './PlaylistsPage';
-import { ListenDiaryPage } from './ListenDiaryPage';
+import { QueueSheet } from '../components/QueueSheet';
+import { querySessions, PlaySession } from '../service/PlaySessionStore';
+import { computeDiaryReport, DiaryPeriod, diaryPeriodRange, DiaryReport } from '../service/ListenDiaryStats';
 import { SettingsPage } from './SettingsPage';
 // 导航子页面（PlayerPage / PlaylistDetail / RecentPage / FollowsPage /
 // UpSpacePage / WatchHistoryPage / FavSyncPage 等）统一为懒加载 ——
@@ -145,7 +147,9 @@ import {
   MINI_BAR_ANIM_TO_EXPAND,
   MINI_BAR_ANIM_TO_COLLAPSE,
   STORE_MINI_BAR_AUTO_EXPAND,
-  STORE_SHOW_DIARY_TAB,
+  STORE_SESSION_REV,
+  STORE_APP_FOREGROUND,
+  CONTENT_END_OFFSET,
   STORE_SHOW_SETTINGS_TAB,
   STORE_MAIN_MINI_BAR_WIDTH,
   STORE_PLAYER_OPEN,
@@ -201,7 +205,7 @@ const BAR_BOTTOM_MARGIN: number = 2;
 const BAR_SIDE_MARGIN_LG: number = 83;
 /**
  * 悬浮页签胶囊**单页签宽度**（vp）：barFloatingStyle.barWidth 显设锁宽值 =
- * 单宽 × 可见页签数（隐藏拾音 / 设置后按 76×N 缩放：4 页签 304 / 3 页签 228 /
+ * 单宽 × 可见页签数（隐藏设置后按 76×N 缩放：4 页签 304 / 3 页签 228 /
  * 2 页签 152），是居中公式 sideMargin=(容器宽−锁宽)/2 的被减数。
  * 校准源：4 页签实测 304（= 76×4），与「队列非空 lg 双胶囊散开」时 HDS 的
  * 实测宽度（S=83 → 304vp）一致，跨状态切换宽度不跳变。
@@ -213,15 +217,14 @@ const BAR_TAB_WIDTH_VP: number = 76;
 
 /**
  * 根 HdsNavigation 统一标题栏：
- * 根栏**四页签常显**（titleMode MINI + hideBackButton + divider OFF），
+ * 根栏**各页签常显**（titleMode MINI + hideBackButton + divider OFF），
  * stackBuilder 承载整块顶栏内容 —— 行 1（56 标题行 / 搜索行）+ 行 2 溢出渲染
  * （position y=56 + clip(false) + hitTestBehavior Transparent，
  * ImmersiveTitleBarContent 同款手法）。
  */
 const TAB_SEARCH: number = 0;
 const TAB_PLAYLISTS: number = 1;
-const TAB_DIARY: number = 2;
-/** 设置页签逻辑 id（拾音 / 设置可隐藏，id 与物理下标经映射层换算，见 physicalIndexOf） */
+/** 设置页签逻辑 id（设置可隐藏，id 与物理下标经映射层换算，见 physicalIndexOf） */
 const TAB_SETTINGS: number = 3;
 /**
  * 屏幕竖向滑动（parallelGesture）判定收/放意图的触发阈值（vp）：
@@ -373,13 +376,13 @@ struct Index {
    */
   @StorageProp(STORE_MINI_BAR_AUTO_EXPAND) miniBarAutoExpand: boolean = true;
 
-  /**
-   * 拾音页签显隐（设置 → 外观「拾音页签」，AppSettings.showDiaryTab 的运行时镜像，
-   * EntryAbility 首帧前首发真值）：false 时 phoneShell 不渲染拾音 TabContent
-   * （底部导航只剩 首页 / 歌单 / 设置），听歌记录采集不受影响。
-   * 变化经 onTabVisibilityChanged 重锚 HdsTabs 非受控 index（见其注释）。
-   */
-  @StorageProp(STORE_SHOW_DIARY_TAB) @Watch('onTabVisibilityChanged') showDiaryTab: boolean = true;
+  @State queueView: boolean = true;
+  @State diarySummary: string = '';
+  @State greeting: string = dayGreeting(new Date().getHours());
+  @StorageProp(STORE_SESSION_REV) @Watch('scheduleSummary') sessionRev: number = 0;
+  @StorageProp(STORE_APP_FOREGROUND) @Watch('scheduleSummary') foreground: boolean = true;
+  private summaryTimer: number = -1;
+  private summarySeq: number = 0;
 
   /**
    * 设置页签显隐（设置 → 外观「设置页签」，AppSettings.showSettingsTab 的运行时镜像）：
@@ -776,79 +779,36 @@ struct Index {
    *
    * 手机壳：HdsTabs 是非受控 index（见 onChange 注释），外部写 activeTab 不会
    * 切换可见页签 —— 必须走 tabController.changeIndex，由 HDS 内部状态切页，
-    * onChange 再回写 activeTab（驱动标题 / 拾音页门控 / 顶栏 stackBuilder）。
+    * onChange 再回写 activeTab（驱动标题 / 顶栏 stackBuilder）。
    */
   @StorageProp(STORE_TAB_SWITCH_REQUEST) @Watch('onTabSwitchRequest') tabSwitchRequest: number = 0;
 
-  /**
-   * 逻辑页签 id → HdsTabs 物理下标：TAB_* 常量与 activeTab 始终持有**逻辑 id**
-   * （0 首页 / 1 歌单 / 2 拾音 / 3 设置，全工程消费方零改动），仅在与
-   * HdsTabs 交互的边界（changeIndex / onChange / 条件渲染）经本组映射换算。
-   * 首页 / 歌单恒可见（物理位固定 0 / 1）；拾音 / 设置可被外观设置隐藏
-   * （物理位随前排隐藏页签前移）；不可见返回 -1，调用方必须守卫。
-   */
+  // 保留旧设置页逻辑编号 3，物理位置跟随可见的底栏项。
   private physicalIndexOf(logical: number): number {
-    if (logical === TAB_SEARCH) {
-      return 0;
+    if (logical === TAB_SEARCH || logical === TAB_PLAYLISTS) {
+      return logical;
     }
-    if (logical === TAB_PLAYLISTS) {
-      return 1;
-    }
-    if (logical === TAB_DIARY) {
-      return this.showDiaryTab ? 2 : -1;
-    }
-    if (logical === TAB_SETTINGS) {
-      if (!this.showSettingsTab) {
-        return -1;
-      }
-      return this.showDiaryTab ? 3 : 2;
-    }
-    return -1;
+    return logical === TAB_SETTINGS && this.showSettingsTab ? 2 : -1;
   }
 
-  /** HdsTabs 物理下标 → 逻辑页签 id（越界 / 未知返回 -1，调用方守卫） */
   private logicalIndexOf(physical: number): number {
-    if (physical === 0) {
-      return TAB_SEARCH;
+    if (physical === 0 || physical === 1) {
+      return physical;
     }
-    if (physical === 1) {
-      return TAB_PLAYLISTS;
-    }
-    if (physical === 2) {
-      return this.showDiaryTab ? TAB_DIARY : (this.showSettingsTab ? TAB_SETTINGS : -1);
-    }
-    if (physical === 3) {
-      return this.showSettingsTab ? TAB_SETTINGS : -1;
-    }
-    return -1;
+    return physical === 2 && this.showSettingsTab ? TAB_SETTINGS : -1;
   }
 
-  /** 当前可见页签数（barFloatingStyle 锁宽公式用） */
   private visibleTabCount(): number {
-    let count: number = 2;
-    if (this.showDiaryTab) {
-      count++;
-    }
-    if (this.showSettingsTab) {
-      count++;
-    }
-    return count;
+    return this.showSettingsTab ? 3 : 2;
   }
 
-  /**
-   * 页签显隐变化重锚（showDiaryTab / showSettingsTab 的 @Watch 共用）：
-   * HdsTabs 是非受控 index，TabContent 增删后 HDS 内部下标会错位 / 越界
-   * （隐藏拾音时设置的物理位 3→2；重新显示时 HDS 内部 2 仍指旧位 —— 不重锚
-   * 会显示错页或空白）。setTimeout(0) 等条件渲染落位后再 changeIndex 重新锚定；
-   * 当前页签本身被隐藏（隐藏设置页签场景）时先回首页。
-   */
   private onTabVisibilityChanged(): void {
     setTimeout((): void => {
       if (this.physicalIndexOf(this.activeTab) < 0) {
         this.activeTab = TAB_SEARCH;
       }
       const physical: number = this.physicalIndexOf(this.activeTab);
-      if (physical > 0) {
+      if (physical >= 0) {
         this.tabController.changeIndex(physical);
       }
     }, 0);
@@ -860,6 +820,9 @@ struct Index {
     if (target < 0) {
       return;
     }
+    if (target === TAB_PLAYLISTS) {
+      this.queueView = false;
+    }
     const physical: number = this.physicalIndexOf(target);
     if (physical >= 0) {
       this.tabController.changeIndex(physical);
@@ -869,17 +832,13 @@ struct Index {
   /**
    * 当前页签下标。HdsTabs 用**非受控 index**（受控 index 会致「切页签迷你栏闪烁/
    * 唱片重置」）：切页签由 HDS 内部状态驱动，onChange 只负责回写本字段，
-   * 驱动页签标题 / 拾音页冷启动门控 / 冷启动恢复，**不再回灌进 HdsTabs 属性**。
-   *
-   * @StorageLink 写穿 AppStorage（STORE_ACTIVE_TAB），拾音页（ListenDiaryPage）
-   * 据此门控全量会话查询到页签首次激活（TabContent 常驻，不看这个的话查询
-   * 照跑在启动路径上，拖冷启动）。onChange 的回写语句无需任何改动。
+   * 驱动页签标题和冷启动恢复。各常驻页通过 STORE_ACTIVE_TAB 判断可见性。
    */
   @StorageLink(STORE_ACTIVE_TAB) activeTab: number = 0;
 
   /**
    * 设置页顶栏副行（「v1.3.8 · 未登录」）：由 SettingsPage 汇总版本号与登录三态
-   * 后写入 AppStorage，本页只订阅显示 —— 顶栏是四页签共用的 stackBuilder，
+   * 后写入 AppStorage，本页只订阅显示 —— 顶栏是各页签共用的 stackBuilder，
    * 让 Index 直接依赖 LoginStore / bundleManager 会把登录态耦合进根容器。
    */
   @StorageProp(STORE_SETTINGS_SUBTITLE) settingsSubtitle: string = '';
@@ -933,20 +892,10 @@ struct Index {
    */
   @StorageProp(STORE_HOME_SEARCH_ENTRY_ACTIVE) homeEntryActive: boolean = true;
 
-  /**
-   * 首页 chip 条在场镜像：列表偏移 < chips 触栏阈值（分类 chip 条顶缘
-     * 尚未触及导航栏底）时 true；chip 条上移到导航栏后 false —— 三个分类
-     * tab 图标（homeTitleRow 内、问候语右侧）淡入，标题与问候语常驻不变。
-   * 阈值随快捷卡行显隐动态（见 HomePage.tabsFlipVp），本组件只读。
-   * 写入口在 HomePage.syncChipsActive，本组件只读（@StorageProp 单向）。
-   */
+  /** 首页分类行滚出后，标题栏显示可切换分类的下拉菜单。 */
   @StorageProp(STORE_HOME_CHIPS_ACTIVE) homeChipsActive: boolean = true;
 
-  /**
-   * 首页分类 tab（推荐 / 排行榜 / 音乐中心）：chip 条（HomeCategoryChips）
-   * 与导航栏三个 tab 图标共享的双向状态（@StorageLink 写穿 —— 图标点击
-   * 切 tab 与 chip 点击完全等价，HomePage @Watch 切内容分支）。
-   */
+  /** 分类行和标题栏菜单共用当前分类。 */
   @StorageLink(STORE_SEARCH_TAB) homeTab: string = 'recommend';
 
   /**
@@ -990,6 +939,7 @@ struct Index {
   private netLostToastShown: boolean = false;
 
   aboutToAppear(): void {
+    this.scheduleSummary();
     // 路由拦截器（登录拦截基础设施 + 同名 push 防抖）：全形态共享同一栈，
     // 只挂一次；先于任何子页 push 挂载，冷启动即生效。
     NavStackHolder.setupInterception();
@@ -1048,7 +998,7 @@ struct Index {
         }
         // 非受控 index（见 activeTab 注释）的代价 = 冷启动不再自动落回上次页签，
         // 这里一次性恢复（activeTab 未持久化时恒为 0，守卫跳过；持久化过则恢复）。
-        // 拾音 / 设置页签可隐藏：物理下标经映射层换算；上次停留的页签本次启动
+        // 设置页签可隐藏：物理下标经映射层换算；上次停留的页签本次启动
         // 已隐藏（physicalIndexOf < 0）时回首页，不越界 changeIndex。
         if (this.activeTab !== TAB_SEARCH) {
           const physical: number = this.physicalIndexOf(this.activeTab);
@@ -1101,6 +1051,8 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    clearTimeout(this.summaryTimer);
+    this.summarySeq++;
     // 首页是常驻根页面，正常不会被销毁；这里注销只是规范做法，避免长期持有窗口对象。
     this.breakpointSystem.unregister();
     this.unbindAvoidArea();
@@ -1322,7 +1274,7 @@ struct Index {
     //   · 其余（手机 / sm 折叠闭合）→ 全不设，HDS sm 默认即居中（实测佐证）。
     const emptyQueue: boolean = this.queue.length === 0;
     const centerSingleBar: boolean = emptyQueue && this.windowWidthVp >= 600;
-    // 锁宽值随可见页签数缩放（隐藏拾音 / 设置后胶囊相应收窄）
+    // 锁宽值随可见页签数缩放（隐藏设置后胶囊相应收窄）
     const lockedBarWidth: number = BAR_TAB_WIDTH_VP * this.visibleTabCount();
     let sideMargin: number | undefined = undefined;
     if (centerSingleBar) {
@@ -1514,15 +1466,19 @@ struct Index {
     Column({ space: 2 }) {
       SymbolGlyph(icon)
         .fontSize(22)
+        .fontWeight(this.activeTab === index ? FontWeight.Bold : FontWeight.Normal)
         .fontColor([this.activeTab === index ? this.themePrimary : $r('sys.color.font_secondary')])
       Text(label)
         .fontSize(11)
-        .fontWeight(FontWeight.Medium)
+        .maxLines(1)
+        .fontWeight(this.activeTab === index ? FontWeight.Bold : FontWeight.Normal)
         .fontColor(this.activeTab === index ? this.themePrimary : $r('sys.color.font_secondary'))
     }
     .alignItems(HorizontalAlign.Center)
     .justifyContent(FlexAlign.Center)
     .height('100%')
+    .accessibilityGroup(true)
+    .accessibilityText(label + (this.activeTab === index ? '，已选中，再点回到顶部' : ''))
      // 播放页展开时页签图标淡出：与容器向四周扩大
      // 同一条 700ms animateTo（playerOpen 在打开/收起主动画闭包内翻转）——
     // HdsTabs 底座不销毁，只是图标逐步衰减。
@@ -1542,7 +1498,7 @@ struct Index {
    * 跨度 n → BASE + (n-1)*STEP，封顶 MAX。点当前页签（跨度 0）不切页，
    * 预置 BASE 只是保持基线。快速连点时 activeTab 尚未回写（onChange 在
    * 动画完成后才触发），距离按旧起点算，误差最多一档时长，可接受。
-   * 跨度按**物理下标**算：隐藏拾音后 歌单→设置 物理相邻，不放大到 420ms；
+   * 跨度按**物理下标**算：列表→设置 物理相邻，不放大到 420ms；
    * 目标 / 当前页签不在可见序列（-1，理论不可达）时回落 BASE。
    */
   private presetTabSwitchDuration(target: number): void {
@@ -1603,23 +1559,24 @@ struct Index {
       return TabScrollerHolder.home;
     }
     if (this.activeTab === TAB_PLAYLISTS) {
-      return TabScrollerHolder.playlists;
-    }
-    if (this.activeTab === TAB_DIARY) {
-      return TabScrollerHolder.diary;
+      return this.queueView ? TabScrollerHolder.queue : TabScrollerHolder.playlists;
     }
     return TabScrollerHolder.settings;
   }
 
-  /**
-   * 标题行（歌单 / 拾音 / 设置三页签共用，行 1）：
-   * 视觉与各页原自绘栏逐字一致（22fp Bold、行高 NAV_TITLE_BAR_HEIGHT）。
-   * 歌单页右侧按钮组（PlTitleActions），读页内状态镜像 + 经持有器回调页面。
-   * 歌单页分支（严格 activeTab === TAB_PLAYLISTS 门控）：
-   * - 多选态：左侧标题换「已选 N」（右侧 PlTitleActions 换全选/完成/删除合并组）；
-   * - 常规态：标题右侧同行统计副行（plSubtitle：N 个歌单 · M 首，14fp 二级色），
-   *   版式对齐首页标题行 homeTitleRow（22fp Bold 标题 + 右侧 14fp 小字同行）。
-   */
+  @Builder
+  private libraryTab(queue: boolean, label: string) {
+    Column({ space: 4 }) {
+      Text(label).fontSize(16).maxLines(1)
+        .fontWeight(this.queueView === queue ? FontWeight.Bold : FontWeight.Normal)
+        .fontColor(this.queueView === queue ? $r('app.color.text_primary') : $r('app.color.text_secondary'))
+      Row().width(18).height(3).borderRadius(2)
+        .backgroundColor(this.queueView === queue ? this.themePrimary : Color.Transparent)
+    }.height(46).justifyContent(FlexAlign.Center).padding({ top: 6, left: 4, right: 4 })
+    .accessibilityGroup(true).accessibilityText(label + (this.queueView === queue ? '，已选中' : ''))
+    .onClick((): void => { this.queueView = queue; })
+  }
+
   @Builder
   tabTitleRow() {
     Row() {
@@ -1632,28 +1589,18 @@ struct Index {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
       } else if (this.activeTab === TAB_PLAYLISTS) {
-        Row({ space: 6 }) {
-          Text(this.tabTitleText())
-            .fontSize(22)
-            .fontWeight(FontWeight.Bold)
-            .fontColor($r('app.color.text_primary'))
-            .maxLines(1)
-          if (this.plSubtitle.length > 0) {
-            Text(this.plSubtitle)
-              .fontSize(14)
-              .fontColor($r('app.color.text_secondary'))
-              .maxLines(1)
-              .flexShrink(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Row({ space: 8 }) {
+          this.libraryTab(true, '当前播放')
+          this.libraryTab(false, '我的歌单')
+          if (!this.queueView && this.windowWidthVp >= 520 && this.plSubtitle) {
+            Text(this.plSubtitle).fontSize(12).maxLines(1).fontColor($r('app.color.text_secondary'))
           }
-        }
-        .layoutWeight(1)
-        .alignItems(VerticalAlign.Center)
+        }.layoutWeight(1)
       } else {
         // 设置页：标题右侧补 13fp 副行（版本号 · 登录态），版式对齐歌单页 plSubtitle。
         // ⚠️ 歌单页那行 14fp 不动 —— 本轮字阶 / 颜色修订只覆盖设置页内。
         Row({ space: 6 }) {
-          Text(this.tabTitleText())
+          Text('设置')
             .fontSize(22)
             .fontWeight(FontWeight.Bold)
             .fontColor($r('app.color.text_primary'))
@@ -1672,7 +1619,7 @@ struct Index {
         .layoutWeight(1)
         .alignItems(VerticalAlign.Center)
       }
-      if (this.activeTab === TAB_PLAYLISTS) {
+      if (this.activeTab === TAB_PLAYLISTS && !this.queueView) {
         PlTitleActions()
       }
     }
@@ -1684,35 +1631,53 @@ struct Index {
     .alignItems(VerticalAlign.Center)
   }
 
-  /**
-   * 时间段问候语：首页标题「BiliMusic」后缀，按当前小时分段 ——
-   * 早上 [5,11) / 中午 [11,13) / 下午 [13,17) / 晚上 [17,23) /
-   * 深夜 [23,24)∪[0,1) / 凌晨 [1,5)。分段规则与拾音页「听歌时段」
-   * 统计共用同一真源（common/DaySegments），两处永远同口径。
-   * 构建时求值：标题行随 homeChipsActive / 切页等状态变化重渲染时刷新，
-   * 应用长时间停留跨段的边界误差由下一次重渲染自愈。
-   */
-  private timeGreeting(): string {
-    return dayGreeting(new Date().getHours());
+  // 只查今天。曲目结算、回到前台及整点更新，避免按播放进度反复统计。
+  private scheduleSummary(): void {
+    clearTimeout(this.summaryTimer);
+    const seq: number = ++this.summarySeq;
+    if (this.foreground) {
+      this.summaryTimer = setTimeout((): void => { this.refreshSummary(seq); }, 350);
+    }
   }
 
-  /**
-   * 首页标题行（TAB_SEARCH，MusicHome HomeTopBar 落地）：
-   * 「BiliMusic」标题 + 时间段问候语 + 右上搜索按钮。标题 / 问候语保持自然宽
-   * 完整显示；宽度弹性全部交给四个分类 tab 图标与搜索按钮之间的 Blank 间距
-   *（随屏宽自适应伸缩，最小 0），屏宽不足时先收间距、再由问候语兜底截断，
-   * 标题保完整。
-   * 列表停在顶部时入口式搜索框可见，图标组与按钮条件卸载（零占位，不挤压
-   * 左侧文案）；chip 条 / 搜索框随内容滚出后各自 200ms OPACITY 转场淡入。
-   * 图标点击写 homeTab（STORE_SEARCH_TAB 写穿），与 chip 点击切 tab 完全等价。
-   */
+  private async refreshSummary(seq: number): Promise<void> {
+    const now: number = Date.now();
+    const date: Date = new Date(now);
+    this.greeting = dayGreeting(date.getHours());
+    date.setHours(date.getHours() + 1, 0, 0, 0);
+    this.summaryTimer = setTimeout((): void => this.scheduleSummary(), Math.max(1000, date.getTime() - now));
+    try {
+      const rows: PlaySession[] = await querySessions(diaryPeriodRange(DiaryPeriod.Day, now).fromMs, now);
+      if (seq !== this.summarySeq) {
+        return;
+      }
+      const today: DiaryReport = computeDiaryReport(DiaryPeriod.Day, now, rows);
+      const duration: string = today.kpiListen.value + today.kpiListen.unit;
+      this.diarySummary = today.isEmpty ? '' : '今天听了 ' + today.kpiSongs.value + ' 首 · ' + duration;
+    } catch (e) {
+      if (seq === this.summarySeq) {
+        this.diarySummary = '';
+      }
+    }
+  }
+
+  private currentCategoryName(): string {
+    return HOME_CATEGORY_CHIPS.find((item: CategoryChipUi): boolean => item.key === this.homeTab)?.title ?? '推荐';
+  }
+
+  private categoryMenu(): MenuElement[] {
+    return HOME_CATEGORY_CHIPS.map((item: CategoryChipUi): MenuElement => {
+      return {
+        value: item.key === this.homeTab ? `${item.title} ✓` : item.title,
+        action: (): void => { this.homeTab = item.key; }
+      };
+    });
+  }
+
+  /** 分类行滚出后收成一个带名称的菜单，窄屏不再并排塞下所有图标。 */
   @Builder
   homeTitleRow() {
     Row() {
-      // 标题 + 时间段问候语：常驻显示（上滑出头部后不随图标淡出）。
-      // ⚠️ 保持自然宽，不设 layoutWeight / flexShrink 封顶 —— 封顶会让标题块
-      // 被右侧固定内容挤到不足自身内容宽而出省略号（线上反馈过）；宽度弹性
-      // 全部交给下方 Blank 间距，不足时仅问候语（flexShrink）兜底截断。
       Row({ space: 6 }) {
         Text('BiliMusic')
           .fontSize(22)
@@ -1740,34 +1705,45 @@ struct Index {
                 showAppToast('设置页签已恢复', 1500);
               })
           )
-        Text(this.timeGreeting())
-          .fontSize(14)
-          .fontColor($r('app.color.text_secondary'))
-          .maxLines(1)
-          .flexShrink(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-      }
-      .alignItems(VerticalAlign.Center)
-      // 四个分类 tab 图标：chip 条滚出导航栏后条件挂载 + OPACITY 转场淡入。
-      // ⚠️ 不用「常驻 + opacity(0)」隐藏 —— 隐藏态仍占 180vp 布局位，列表停在
-      // 顶部时会挤压问候语出省略号；条件挂载让隐藏态零占位。挂载 / 卸载的
-      // 布局变化由 Blank 间距吞掉，标题左锚、按钮右锚均不位移。
-      if (!this.homeChipsActive) {
-        Row({ space: 4 }) {
-          ForEach(
-            HOME_CATEGORY_CHIPS,
-            (item: CategoryChipUi): void => {
-              this.HomeNavTabIcon(item)
-            },
-            (item: CategoryChipUi): string => `nav_${item.key}`
-          )
+        if (this.homeChipsActive) {
+          Text(this.greeting)
+            .fontSize(14)
+            .fontColor($r('app.color.text_secondary'))
+            .maxLines(1)
+            .flexShrink(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (this.diarySummary) {
+            Row({ space: 4 }) {
+              SymbolGlyph($r('sys.symbol.waveform')).fontSize(14).fontColor([this.themePrimary])
+              Text(this.diarySummary).fontSize(12).fontColor($r('app.color.text_secondary'))
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+            }.height(44).flexShrink(1).padding({ left: 4 })
+            .accessibilityGroup(true).accessibilityText('打开拾音，' + this.diarySummary)
+            .onClick((): void => { NavStackHolder.push('ListenDiary', 'today'); })
+          }
         }
-        .margin({ left: 8 })
-        .transition(TransitionEffect.OPACITY.animation({ duration: 200, curve: Curve.EaseOut }))
       }
-      // 自适应间距：吃掉标题块与图标组 / 搜索按钮之间的全部剩余宽度，随屏宽
-      // 伸缩（最小 0）；屏宽不足时先收间距、再由上方问候语兜底截断。
-      Blank()
+      .layoutWeight(1)
+      .alignItems(VerticalAlign.Center)
+      if (!this.homeChipsActive) {
+        Row({ space: 6 }) {
+          Text(this.currentCategoryName())
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
+            .maxLines(1)
+          SymbolGlyph($r('sys.symbol.chevron_down'))
+            .fontSize(12)
+            .fontColor([$r('app.color.text_secondary')])
+        }
+        .height(36)
+        .padding({ left: 12, right: 12 })
+        .borderRadius(18)
+        .backgroundColor($r('app.color.bg_card'))
+        .accessibilityGroup(true)
+        .accessibilityText('切换分类，当前' + this.currentCategoryName())
+        .bindMenu(this.categoryMenu())
+      }
       // 右上搜索按钮：入口式搜索框滚出视口后条件挂载 + OPACITY 转场淡入
       //（同上方图标组：隐藏态零占位，不挤左侧标题 / 问候语）。
       if (!this.homeEntryActive) {
@@ -1793,34 +1769,8 @@ struct Index {
   }
 
   /**
-   * 导航栏单个分类 tab 图标按钮（homeTitleRow 三图标之一）：
-   * 与右上搜索按钮同几何语言（40×40 圆按钮 + 20×20 Template 图标），
-   * 图标复用 chip 条同款（HOME_CATEGORY_CHIPS 单一来源，方案 B 面性 SVG：
-   * renderMode(Template) + fillColor 上色，见 HomeCategoryChips 头注释）；
-   * 选中态主题粉、未选中次级文字色，点击写 homeTab 切 tab。
-   */
-  @Builder
-  private HomeNavTabIcon(item: CategoryChipUi) {
-    Button() {
-      Image(item.icon)
-        .width(20)
-        .height(20)
-        .renderMode(ImageRenderMode.Template)
-        .fillColor(this.homeTab === item.key ? this.themePrimary : $r('app.color.text_secondary'))
-        .interpolation(ImageInterpolation.High)
-    }
-    .type(ButtonType.Circle)
-    .width(40)
-    .height(40)
-    .backgroundColor(Color.Transparent)
-    .onClick((): void => {
-      this.homeTab = item.key;
-    })
-  }
-
-  /**
    * 根栏 stackBuilder 全量内容：
-     * 首页 = homeTitleRow（「BiliMusic」+ 右上搜索按钮）；歌单 / 拾音 / 设置
+     * 首页 = homeTitleRow（「BiliMusic」+ 右上搜索按钮）；列表 / 设置
      * 页签 = 标题行 —— 歌单页多选动作组由 PlTitleActions 渲染在标题行内
      * （「歌单」标题 layoutWeight(1) 把动作组挤到行右侧），
      * 标题行下方不再有第二行工具条。
@@ -1831,22 +1781,6 @@ struct Index {
     if (this.activeTab === TAB_SEARCH) {
       Stack() {
         this.homeTitleRow()
-      }
-      .width('100%')
-      .height('100%')
-      .clip(false)
-      .hitTestBehavior(HitTestMode.Transparent)
-    } else if (this.activeTab === TAB_PLAYLISTS) {
-      Stack() {
-        this.tabTitleRow()
-      }
-      .width('100%')
-      .height('100%')
-      .clip(false)
-      .hitTestBehavior(HitTestMode.Transparent)
-    } else if (this.activeTab === TAB_DIARY) {
-      Stack() {
-        this.tabTitleRow()
       }
       .width('100%')
       .height('100%')
@@ -1889,19 +1823,6 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .hitTestBehavior(HitTestMode.Transparent)
-  }
-
-  /**
-   * 当前页签的标题文案（歌单 / 拾音 / 设置；搜索页签行 1 是搜索行，不取文案）。
-   */
-  private tabTitleText(): string {
-    if (this.activeTab === TAB_DIARY) {
-      return '拾音';
-    }
-    if (this.activeTab === TAB_PLAYLISTS) {
-      return '歌单';
-    }
-    return '设置';
   }
 
   build() {
@@ -1969,17 +1890,21 @@ struct Index {
             }.tabBar(this.tabItem(0, '首页', $r('sys.symbol.house')))
 
             TabContent() {
-              PlaylistsPage()
-            }.tabBar(this.tabItem(1, '歌单', $r('sys.symbol.list_bullet')))
-
-            // 拾音 / 设置页签可隐藏（外观设置开关）：条件渲染 TabContent，
-            // 物理下标由映射层（physicalIndexOf / logicalIndexOf）换算，
-            // activeTab 恒存逻辑 id，两页页内逻辑零改动。
-            if (this.showDiaryTab) {
-              TabContent() {
-                ListenDiaryPage()
-              }.tabBar(this.tabItem(2, '拾音', $r('sys.symbol.waveform_path_ecg_heart')))
-            }
+              Stack() {
+                // 保持歌单页挂载，播放页的「去歌单页选」请求仍能直接进入选歌单状态。
+                PlaylistsPage().visibility(this.queueView ? Visibility.None : Visibility.Visible)
+                if (this.queueView) {
+                  Column() {
+                    QueueSheet({
+                      showSheet: this.queueView,
+                      inlineScroller: TabScrollerHolder.queue,
+                      bottomInset: CONTENT_END_OFFSET + this.safeBottom
+                    })
+                  }.width('100%').height('100%')
+                  .padding({ top: this.safeTop + NAV_TITLE_BAR_HEIGHT })
+                }
+              }.width('100%').height('100%')
+            }.tabBar(this.tabItem(1, '列表', $r('sys.symbol.music_note_list')))
 
             if (this.showSettingsTab) {
               TabContent() {
@@ -2002,11 +1927,16 @@ struct Index {
           // 整条悬浮栏（含 miniBar 槽位）→ PlayBar 销毁重建（唱片 animator
           // 重建回正 + 胶囊闪动；barFloatingStyle 内容键缓存只挡住了样式对象
           // 重建那条路，挡不住这条）。切页签完全交给 HDS 内部状态，onChange 只
-          // 回写 activeTab 驱动页签标题 / 拾音页门控，不再回灌属性 → HdsTabs
+          // 回写 activeTab 驱动页签标题，不再回灌属性 → HdsTabs
           // 属性恒定 → 悬浮栏不重排。冷启动恢复上次页签由 aboutToAppear 的
           // 100ms 延迟块一次性 changeIndex()。
+          .onTabBarClick((index: number): void => {
+            if (this.logicalIndexOf(index) === this.activeTab && !this.playerOpen && !this.subPageActive) {
+              this.activeTabScroller().scrollEdge(Edge.Top);
+            }
+          })
           .onChange((index: number): void => {
-            // 物理下标 → 逻辑 id 后回写（拾音 / 设置可隐藏，两者不再恒等）；
+            // 物理下标 → 逻辑 id 后回写（设置可隐藏，两者不再恒等）；
             // 越界回调（重锚竞态，理论不可达）守卫跳过，保住旧值。
             const logical: number = this.logicalIndexOf(index);
             if (logical >= 0) {

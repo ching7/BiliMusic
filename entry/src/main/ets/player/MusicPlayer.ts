@@ -47,11 +47,12 @@ import { loadChaptersForTrack, setChapterPublishListener } from '../service/Chap
 import { notifyPlaybackHint } from '../common/ToastChannel';
 import { AppPreferences } from '../preferences/AppPreferences';
 import { hasNetwork, isUnmeteredNetwork } from '../utils/NetworkUtil';
-import { toThumbUrl } from '../utils/TextUtil';
+import { compactPlaybackTitle, toThumbUrl } from '../utils/TextUtil';
 import { CdnLineOption, CDN_LINE_AUTO, probeCdnLinesInOrder, setAutoPickedCdnLine } from '../utils/CdnLine';
 import { BILI_REFERER, LOCK_CARD_SLEEP_MINUTES } from '../common/Constants';
 import {
   AppSettings,
+  buildTrack,
   downloadQualityId,
   LyricLine,
   LyricResult,
@@ -477,6 +478,14 @@ export class MusicPlayer {
   /** 音量引擎最近一次写入 AVPlayer 的音量：淡入/淡出斜坡交接时从它起坡，避免跳变 */
   private lastEngineVolume: number = 1;
   private session: avSession.AVSession | null = null;
+  // 车机可能在列表刷新后才返回上一屏的选曲指令，不能拿可变的数组下标当 itemId。
+  private sessionItemIds: Map<string, number> = new Map<string, number>();
+  private nextSessionItemId: number = 1;
+  private sessionWindowStart: number = -1;
+  private sessionQueueSnapshot: string = '';
+  private sessionQueueTimer: number = -1;
+  private sessionQueueBusy: boolean = false;
+  private sessionQueueDirty: boolean = false;
   /**
    * 系统桌面歌词组件能力探测结果缓存（null = 未探测）：
    * avSession.isDesktopLyricSupported 结果进程内不变，探测一次即可。
@@ -581,6 +590,8 @@ export class MusicPlayer {
   private lastRiskControlSelfHealAt: number = 0;
   private playerState: string = 'idle';
   private loadToken: number = 0;
+  // 漫游请求返回前如果用户操作过播放器，不再替换队列。
+  commandRevision: number = 0;
   /**
    * 播放器实例摘除计数：detachAndClearPlayer 每摘掉一个旧实例就 +1。
    * 用途见 recoverAfterLoadFailure —— 区分「播放器握着的是旧歌的音源」与
@@ -721,6 +732,8 @@ export class MusicPlayer {
    * 用户通话中手动暂停/播放会经 pause()/play() 开头作废本标志，挂断后不再自动恢复。
    */
   private pausedForCall: boolean = false;
+  private callActive: boolean = false;
+  private bluetoothResumeTimer: number = -1;
   /** 电话状态订阅只挂一次（init 可能被多次调用） */
   private callWatchStarted: boolean = false;
   /**
@@ -907,8 +920,9 @@ export class MusicPlayer {
    */
   private startAudioRouteWatch(): void {
     AudioRouteWatcher.getInstance().start((): void => {
+      this.cancelBluetoothResume();
       const playing: boolean = (AppStorage.get(STORE_IS_PLAYING) as boolean) ?? false;
-      if (!playing) {
+      if (this.casting || (!playing && !(this.isPreparing && this.shouldAutoplay) && !this.playAfterSeekPending)) {
         return;
       }
       console.info('bluetooth lost while playing -> pause');
@@ -926,34 +940,32 @@ export class MusicPlayer {
    * （迁移口径只认「非蓝牙 → 蓝牙」）；应用未运行时无监听（平台限制）。
    */
   private onBluetoothGained(): void {
-    // 开关就近读偏好（内存缓存）：低频事件不值得常驻 AppStorage 镜像
-    if (!AppPreferences.getSettings().autoPlayOnBluetooth) {
+    this.cancelBluetoothResume();
+    if (!this.canResumeBluetooth()) {
       return;
     }
-    // 已在播放：只是出声设备切换，不重复拉起
-    const playing: boolean = (AppStorage.get(STORE_IS_PLAYING) as boolean) ?? false;
-    if (playing) {
-      return;
-    }
-    // 投播中：远端是播放引擎，本机蓝牙接入不该把声音抢回本机
-    if (this.casting) {
-      return;
-    }
-    // 延时 1.5s 复核：SCO/A2DP 重协商可能造成首选输出瞬态翻转，立刻续播会
-    // 「连了一瞬又切走却开始放歌」；复核窗口内用户手动开播（已播放）或路由
-    // 已离开蓝牙（isPreferredBluetooth=false）都放弃。
-    setTimeout((): void => {
-      const stillPlaying: boolean = (AppStorage.get(STORE_IS_PLAYING) as boolean) ?? false;
-      if (stillPlaying || this.casting) {
+    this.bluetoothResumeTimer = setTimeout((): void => {
+      this.bluetoothResumeTimer = -1;
+      if (!this.canResumeBluetooth() || !AudioRouteWatcher.getInstance().isPreferredBluetooth()) {
         return;
       }
-      if (!AudioRouteWatcher.getInstance().isPreferredBluetooth()) {
-        return;
-      }
-      console.info('bluetooth audio connected while idle -> auto resume (autoPlayOnBluetooth)');
       this.play();
       this.notifyHint('已连接蓝牙，自动继续播放');
     }, 1500);
+  }
+
+  private canResumeBluetooth(): boolean {
+    return AppPreferences.getSettings().autoPlayOnBluetooth && !this.callActive
+      && !this.casting && !this.isPreparing && !this.playAfterSeekPending
+      && !this.wasPlayingBeforeInterrupt && !AppStorage.get<boolean>(STORE_IS_PLAYING)
+      && this.currentTrackSnapshot() !== null;
+  }
+
+  private cancelBluetoothResume(): void {
+    if (this.bluetoothResumeTimer !== -1) {
+      clearTimeout(this.bluetoothResumeTimer);
+      this.bluetoothResumeTimer = -1;
+    }
   }
 
   /**
@@ -982,7 +994,8 @@ export class MusicPlayer {
       observer.on('callStateChange', (data: observer.CallStateInfo): void => {
         const playing: boolean = (AppStorage.get(STORE_IS_PLAYING) as boolean) ?? false;
         plogInfo(`[CallState] state=${data.state} isPlaying=${playing} pausedForCall=${this.pausedForCall}`);
-        if (data.state === call.CallState.CALL_STATE_IDLE) {
+        this.callActive = data.state !== call.CallState.CALL_STATE_IDLE;
+        if (!this.callActive) {
           // 挂断：只有「因通话暂停且用户没动过」才自动恢复
           if (!this.pausedForCall) {
             return;
@@ -993,6 +1006,7 @@ export class MusicPlayer {
           }
           return;
         }
+        this.cancelBluetoothResume();
         // 响铃 / 拨出 / 通话中（RINGING/OFFHOOK/ANSWERED）。
         // 先 pause() 再置标志 —— pause() 开头会作废 pausedForCall，顺序反了标志就被自己清掉。
         if (playing) {
@@ -1117,6 +1131,10 @@ export class MusicPlayer {
       if (this.queuePersistDirty) {
         this.savePlayerStateNow();
       }
+      const current: Track | null = this.currentTrackSnapshot();
+      if (current !== null && current.id === this.lastMetadataAssetId) {
+        this.publishMetadataNow(current);
+      }
     }, QUEUE_PERSIST_DEBOUNCE_MS);
   }
 
@@ -1224,11 +1242,11 @@ export class MusicPlayer {
     this.queue = safeQueue;
     this.shuffledQueue = this.shuffle(this.queue);
     this.currentIndex = typeof state.currentIndex === 'number' ? state.currentIndex : -1;
-    // 越界夹取：队列被条数上限截尾 / 旧迁移数据异常时，把游标拉回有效区间
+    // 当前曲已移出队列时，游标停在原位置的前一项，-1 表示首项之前。
     if (this.queue.length === 0) {
       this.currentIndex = -1;
-    } else if (this.currentIndex < 0) {
-      this.currentIndex = 0;
+    } else if (!Number.isInteger(this.currentIndex) || this.currentIndex < -1) {
+      this.currentIndex = -1;
     } else if (this.currentIndex >= this.queue.length) {
       this.currentIndex = this.queue.length - 1;
     }
@@ -1246,9 +1264,22 @@ export class MusicPlayer {
     // 暂停态恢复：不自动出声，等待用户点击继续
     this.setStore(STORE_IS_PLAYING, false);
     this.pendingResumePosition = pos > 0 ? pos : -1;
+    // 冷启动时让车机能看到可续播的曲目和进度，不解析音源、不触发播放。
+    this.publishMetadataNow(safeTrack);
+    this.updateSessionState();
   }
 
   private setStore(key: string, value: Object | null): void {
+    if (key === STORE_CURRENT_TRACK && value !== null) {
+      // 候选、缓存和音源回包都可能带着过期的收藏状态，以本机收藏为准。
+      const track: Track = value as Track;
+      const liked: boolean = LibraryStore.getFavoriteTracks().some((t: Track): boolean => t.id === track.id);
+      if (track.isLiked !== liked) {
+        const copy: Track = buildTrack(track);
+        copy.isLiked = liked;
+        value = copy;
+      }
+    }
     if (value === null) {
       AppStorage.delete(key);
     } else {
@@ -1264,7 +1295,16 @@ export class MusicPlayer {
   }
 
   private syncQueue(): void {
-    this.setStore(STORE_QUEUE, this.queue);
+    // 冷启动会重新洗牌，插入、拖动也会改变位置。落盘和通知界面之前先按 id 对齐。
+    const current: Track | null = this.currentTrackSnapshot();
+    if (current !== null) {
+      const index: number = this.displayQueue().findIndex((t: Track): boolean => t.id === current.id);
+      if (index >= 0) {
+        this.currentIndex = index;
+      }
+    }
+    this.setStore(STORE_QUEUE, this.displayQueue());
+    this.scheduleSessionQueue();
   }
 
   private displayQueue(): Track[] {
@@ -1622,6 +1662,89 @@ export class MusicPlayer {
     return (AppStorage.get(STORE_CURRENT_TRACK) as Track) ?? null;
   }
 
+  // 合并批量加歌和连续切歌。先前的系统调用完成后才发下一份快照，避免旧队列覆盖新队列。
+  private scheduleSessionQueue(): void {
+    if (!this.session) {
+      return;
+    }
+    this.sessionQueueDirty = true;
+    if (this.sessionQueueTimer !== -1 || this.sessionQueueBusy) {
+      return;
+    }
+    this.sessionQueueTimer = setTimeout((): void => {
+      this.sessionQueueTimer = -1;
+      if (this.session) {
+        this.publishSessionQueue(this.session);
+      }
+    }, 150);
+  }
+
+  private async publishSessionQueue(session: avSession.AVSession): Promise<void> {
+    this.sessionQueueBusy = true;
+    this.sessionQueueDirty = false;
+    try {
+      const order: Track[] = this.displayQueue();
+      // 长歌单仅同步当前播放位置附近的 41 首，不传播放直链、文件路径或图片。
+      // 车机浏览长列表时，只在离边缘不足 6 首时移动窗口，避免每次切歌都重置滚动位置。
+      const offset: number = this.currentIndex - this.sessionWindowStart;
+      const maxStart: number = Math.max(0, order.length - 41);
+      const stable: boolean = this.sessionWindowStart >= 0 && this.sessionWindowStart <= maxStart &&
+        (offset >= 6 || this.sessionWindowStart === 0) && (offset <= 34 || this.sessionWindowStart === maxStart);
+      const start: number = stable ? this.sessionWindowStart : Math.max(0, Math.min(this.currentIndex - 20, maxStart));
+      const ids: Map<string, number> = new Map<string, number>();
+      const items: avSession.AVQueueItem[] = [];
+      for (let i = start; i < Math.min(start + 41, order.length); i++) {
+        const track: Track = order[i];
+        if (!track.id || ids.has(track.id)) {
+          continue;
+        }
+        const itemId: number = this.sessionItemIds.get(track.id) ?? this.nextSessionItemId++;
+        ids.set(track.id, itemId);
+        items.push({
+          itemId: itemId,
+          description: {
+            assetId: track.id,
+            title: compactPlaybackTitle(track.title) || '未命名歌曲',
+            artist: track.artist || 'BiliMusic'
+          }
+        });
+      }
+      const snapshot: string = JSON.stringify(items);
+      if (snapshot === this.sessionQueueSnapshot) {
+        this.sessionWindowStart = start;
+        this.updateSessionState();
+        return;
+      }
+      await session.setAVQueueItems(items);
+      if (session === this.session) {
+        this.sessionWindowStart = start;
+        this.sessionQueueSnapshot = snapshot;
+        this.sessionItemIds = ids;
+        this.updateSessionState();
+      }
+    } catch (e) {
+      console.warn(`setAVQueueItems failed: ${JSON.stringify(e)}`);
+    } finally {
+      this.sessionQueueBusy = false;
+      if (this.sessionQueueDirty) {
+        this.scheduleSessionQueue();
+      }
+    }
+  }
+
+  private playSessionItem(itemId: number): void {
+    const track: Track | undefined = this.displayQueue().find((t: Track): boolean =>
+      this.sessionItemIds.get(t.id) === itemId);
+    if (!track) {
+      return;
+    }
+    if (track.id !== this.currentTrackSnapshot()?.id) {
+      this.playTrack(track);
+    } else if (!AppStorage.get<boolean>(STORE_IS_PLAYING)) {
+      this.play();
+    }
+  }
+
   private registerSessionEvents(session: avSession.AVSession): void {
     try {
       session.on('play', (): void => {
@@ -1634,10 +1757,10 @@ export class MusicPlayer {
         this.seek(time / 1000);
       });
       session.on('playNext', (): void => {
-        this.next();
+        this.stepFromControls(true);
       });
       session.on('playPrevious', (): void => {
-        this.prev();
+        this.stepFromControls(false);
       });
       // 媒体中心 / HiCar 车机卡片扩展命令：快进快退 / 收藏 / 倍速 / 播放模式。
       // fastForward/rewind 的 time 单位毫秒，缺省 15s（与 AVMetadata.skipIntervals 一致）。
@@ -1665,6 +1788,12 @@ export class MusicPlayer {
       });
     } catch (e) {
       console.error(`register session events failed: ${JSON.stringify(e)}`);
+    }
+    try {
+      session.on('stop', (): void => { this.pause(); });
+      session.on('skipToQueueItem', (itemId: number): void => { this.playSessionItem(itemId); });
+    } catch (e) {
+      console.warn(`register queue controls failed: ${JSON.stringify(e)}`);
     }
   }
 
@@ -1906,7 +2035,7 @@ export class MusicPlayer {
     const description: avSession.AVMediaDescription = {
       assetId: track.id,
       // 远端/车机用 title 渲染歌名（兜底口径与 buildAVMetadata 一致）
-      title: track.title || '未命名歌曲',
+      title: compactPlaybackTitle(track.title) || '未命名歌曲',
       mediaType: 'AUDIO',
       mediaUri: this.lastResolvedPlayUrl,
       startPosition: startPosMs > 0 ? startPosMs : 0,
@@ -2055,6 +2184,7 @@ export class MusicPlayer {
   private updateSessionMetadata(track: Track): void {
     // 章态随曲目切换：清空旧章 + 自触发章节加载（播放页未打开也能拿到章节）
     this.ensureTrackChapters(track);
+    this.scheduleSessionQueue();
     if (!this.session) {
       return;
     }
@@ -2122,7 +2252,7 @@ export class MusicPlayer {
       : '';
     const meta: avSession.AVMetadata = {
       assetId: track.id,
-      title: chapterTitle.length > 0 ? chapterTitle : (track.title || '未命名歌曲'),
+      title: chapterTitle.length > 0 ? chapterTitle : (compactPlaybackTitle(track.title) || '未命名歌曲'),
       artist: chapterArtist.length > 0 ? chapterArtist : (track.artist || 'BiliMusic'),
       album: 'BiliMusic',
       duration: Math.round(durationSec * 1000),
@@ -2137,13 +2267,14 @@ export class MusicPlayer {
     if (this.coverCacheAssetId === track.id && this.coverCache !== undefined) {
       meta.mediaImage = this.coverCache;
     }
-    // 上一曲/下一曲：按队列索引上报，越界不设字段——媒体中心/车机据此把按钮点亮/置灰
-    const prev: Track | undefined = this.queue[this.currentIndex - 1];
-    const next: Track | undefined = this.queue[this.currentIndex + 1];
-    if (prev !== undefined) {
+    // 手动切歌在首尾循环。即使当前曲被移出队列，也按 prev / next 的游标上报。
+    const order: Track[] = this.displayQueue();
+    const prev: Track | undefined = order[this.previousIndex()] ?? order[order.length - 1];
+    const next: Track | undefined = order[this.currentIndex + 1] ?? order[0];
+    if (prev && prev.id !== track.id) {
       meta.previousAssetId = prev.id;
     }
-    if (next !== undefined) {
+    if (next && next.id !== track.id) {
       meta.nextAssetId = next.id;
     }
     // 歌词：仅当当前生效的歌词键（章级伪曲目 id / 整曲 id）已拼好 LRC 才带上
@@ -2525,7 +2656,7 @@ export class MusicPlayer {
   private declareSessionCapabilities(session: avSession.AVSession): void {
     try {
       session.setMediaCenterControlType([
-        'playNext', 'playPrevious', 'fastForward', 'rewind', 'setSpeed', 'setLoopMode', 'toggleFavorite'
+        'playPrevious', 'playNext', 'toggleFavorite', 'setLoopMode', 'rewind', 'fastForward', 'setSpeed'
       ]).catch((e: BusinessError): void => {
         console.error(`setMediaCenterControlType failed: ${e.code} ${e.message}`);
       });
@@ -2787,6 +2918,7 @@ export class MusicPlayer {
       this.session.setAVPlaybackState({
         state: state,
         position: position,
+        activeItemId: track ? (this.sessionItemIds.get(track.id) ?? -1) : -1,
         isFavorite: track !== null && track.isLiked,
         loopMode: repeatModeToLoopMode(this.repeatMode),
         speed: this.playbackSpeed
@@ -2886,6 +3018,7 @@ export class MusicPlayer {
     }
     return {
       id: track.id,
+      category: source.category || track.category,
       title: track.title.length > 0 ? track.title : source.title,
       artist: track.artist.length > 0 ? track.artist : source.artist,
       coverUrl: cover,
@@ -4285,6 +4418,7 @@ export class MusicPlayer {
       audioQuality: track.audioQuality,
       audioBandwidth: track.audioBandwidth,
       audioMimeType: track.audioMimeType,
+      category: track.category,
       localFilePath: localPath
     };
   }
@@ -4735,6 +4869,8 @@ export class MusicPlayer {
   }
 
   playTrack(track: Track, startAtSec: number = 0): void {
+    this.commandRevision++;
+    this.cancelBluetoothResume();
     // 类型保护（同 loadAndPlay）：本方法是所有播放入口的汇聚点
     //（playNow / playAll / next / prev / 页面点播全走这里），队列元素运行时
     // 可能为 null/undefined（反序列化产物），必须先拦后读 localFilePath
@@ -4746,7 +4882,8 @@ export class MusicPlayer {
     // 探测失败一律放行（isUnmeteredNetwork 的约定：拦错了比放行更伤用户）。
     // 拦截点选在 playTrack：playNow / playAll / 自动切下一首全部经由这里，一处拦截全覆盖。
     const localPath: string = track.localFilePath ?? '';
-    if (localPath.length === 0
+    if ((this.casting || (!localPath && !DownloadManager.getInstance().completedLocalPath(track.id)
+      && !hasListenCache(track.id)))
       && AppPreferences.getSettings().wifiOnlyPlay
       && !isUnmeteredNetwork()) {
       this.notifyHint('已开启「仅 WiFi 播放」，当前为移动网络');
@@ -4793,6 +4930,8 @@ export class MusicPlayer {
   }
 
   play(): void {
+    this.commandRevision++;
+    this.cancelBluetoothResume();
     // 新播放周期开始：作废上一打断周期的续播意图（RESUME 自动续播消费的是
     // 「系统打断那一刻正在播」这一事实，用户手动开播后旧事实不再成立；
     // 也拦掉迟到 / 重复派发的 RESUME 二次拉起）。
@@ -4942,6 +5081,8 @@ export class MusicPlayer {
   }
 
   pause(fade: boolean = false): void {
+    this.commandRevision++;
+    this.cancelBluetoothResume();
     // 用户主动暂停（锁屏媒体卡片 / 迷你条 / 播放页 / 耳机线控…全走这里）：
     // 作废「打断前在播放」的自动续播意图 —— 否则上一个打断周期残留的意图
     // 会在下一次焦点归还（如微信消息提示音结束）时把已暂停的音乐错误拉起。
@@ -5069,6 +5210,11 @@ export class MusicPlayer {
    * 清空即自然失忆，零额外清理逻辑。
    */
   private rememberedStartSec(track: Track): number {
+    return MusicPlayer.resumePosition(track, LibraryStore.getRecentProgressSec(track.id));
+  }
+
+  /** 列表直接用记录上的秒数，播放时以媒体库的最新值为准。 */
+  static resumePosition(track: Track, posSec: number): number {
     // 「续播」总开关（设置 → 播放，默认开）：关闭后切歌 / 新播放一律不取
     // 「上次听到」记忆位置，从头起播 —— playTrack 自然落到 replayStartSec，
     // 「限定播放进度·跳过片头」不受影响仍生效。记录侧不受影响：位置照常记，
@@ -5077,7 +5223,6 @@ export class MusicPlayer {
     if (!AppPreferences.getSettings().resumeFromProgress) {
       return 0;
     }
-    const posSec: number = LibraryStore.getRecentProgressSec(track.id);
     const dur: number = track.duration > 0 ? track.duration : 0;
     // 片尾限定感知（读侧兜底）：限定点（时长 − 片尾秒数）即该曲「有效结尾」，
     // 落在限定点及之后的位置（停播残留 / 旧脏数据）一律视为听完 → 不续播，
@@ -5211,14 +5356,38 @@ export class MusicPlayer {
     }
   }
 
+  // 手动切歌遇到隧道断网或仅 Wi-Fi 限制时，沿原播放顺序找下一首本地歌。
+  // 不改队列，不影响自动播完的停止规则，也不替用户改掉明确点选的歌曲。
+  stepFromControls(forward: boolean): void {
+    if (this.casting || (hasNetwork() && (!AppPreferences.getSettings().wifiOnlyPlay || isUnmeteredNetwork()))) {
+      if (forward) {
+        this.next();
+      } else {
+        this.prev();
+      }
+      return;
+    }
+    const order: Track[] = this.displayQueue();
+    const current: string = this.currentTrackSnapshot()?.id ?? '';
+    const downloads: Set<string> = DownloadManager.getInstance().completedIds();
+    const first: number = forward ? this.currentIndex + 1 : this.previousIndex();
+    for (let i = 0; i < order.length; i++) {
+      const track: Track = order[(first + (forward ? i : -i) + order.length) % order.length];
+      if (track.id !== current && !track.isLive &&
+        (track.localFilePath || downloads.has(track.id) || hasListenCache(track.id))) {
+        this.playTrack(track);
+        return;
+      }
+    }
+    this.notifyHint('没有其他本地歌曲，保留当前播放');
+  }
+
   next(): void {
     const dq: Track[] = this.displayQueue();
     if (dq.length === 0) {
       return;
     }
     const idx: number = this.currentIndex + 1 >= dq.length ? 0 : this.currentIndex + 1;
-    this.currentIndex = idx;
-    this.shouldAutoplay = true;
     this.playTrack(dq[idx]);
   }
 
@@ -5227,10 +5396,14 @@ export class MusicPlayer {
     if (dq.length === 0) {
       return;
     }
-    const idx: number = this.currentIndex - 1 < 0 ? dq.length - 1 : this.currentIndex - 1;
-    this.currentIndex = idx;
-    this.shouldAutoplay = true;
-    this.playTrack(dq[idx]);
+    const idx: number = this.previousIndex();
+    this.playTrack(dq[idx < 0 ? dq.length - 1 : idx]);
+  }
+
+  private previousIndex(): number {
+    const atCursor: Track | undefined = this.displayQueue()[this.currentIndex];
+    return atCursor && atCursor.id === this.currentTrackSnapshot()?.id
+      ? this.currentIndex - 1 : this.currentIndex;
   }
 
   private findIndexInDisplay(id: string): number {
@@ -5245,10 +5418,33 @@ export class MusicPlayer {
 
   setQueue(tracks: Track[]): void {
     this.queue = tracks.slice();
+    this.currentIndex = -1;
     this.shuffledQueue = this.shuffle(tracks);
     this.syncQueue();
     this.markQueueDirty();
     this.savePlayerStateNow();
+  }
+
+  // 选歌阶段只检查首曲，不改动当前队列。解析结果沿用播放器同档位缓存。
+  async canStartTrack(track: Track, online: boolean): Promise<boolean> {
+    try {
+      if (!this.casting) {
+        const path: string = track.localFilePath || DownloadManager.getInstance().completedLocalPath(track.id) ||
+          cachedListenPath(track.id);
+        if (path && await fs.access(path) && (await fs.stat(path)).size > 0) {
+          return true;
+        }
+      }
+      if (!online || !hasNetwork() || (AppPreferences.getSettings().wifiOnlyPlay && !isUnmeteredNetwork())) {
+        return false;
+      }
+      const source: TrackSource = await extractAudioFromVideo(track.bvid, {
+        aid: track.aid, cid: track.cid
+      }, this.currentPlayQualityId());
+      return !!source.audioUrl;
+    } catch (e) {
+      return false;
+    }
   }
 
   playAll(tracks: Track[]): void {
@@ -5256,7 +5452,6 @@ export class MusicPlayer {
       return;
     }
     this.setQueue(tracks);
-    this.currentIndex = 0;
     this.playTrack(tracks[0]);
     this.savePlayerStateNow();
   }
@@ -5365,6 +5560,7 @@ export class MusicPlayer {
     if (this.diarySessionStartAt > 0 && this.diarySessionMs > 0 && track !== null) {
       appendSession({
         trackId: track.id,
+        category: track.category,
         title: track.title,
         artist: track.artist,
         upMid: track.upMid,
@@ -5436,7 +5632,7 @@ export class MusicPlayer {
 
   /**
     * 把曲目插到当前曲目之后：按 id 去重，并保持 currentIndex 仍指向正在播放的那首。
-    * 随机播放下 shuffledQueue 会重排，必须按当前曲目 id 重新定位，否则「下一首」会跳错。
+    * 随机播放时将分 P 插到实际播放顺序中的当前曲之后。
     *
      * 返回**实际插入条数**（去重后），调用方用它对照展开总数，
      * 暴露「合集加载不完整」的另一根因——队列已有同 id 条目被去重吃掉。
@@ -5446,7 +5642,13 @@ export class MusicPlayer {
       return 0;
     }
     const existing: Set<string> = new Set<string>(this.queue.map((t: Track): string => t.id));
-    const fresh: Track[] = tracks.filter((t: Track): boolean => !existing.has(t.id));
+    const fresh: Track[] = tracks.filter((t: Track): boolean => {
+      if (existing.has(t.id)) {
+        return false;
+      }
+      existing.add(t.id);
+      return true;
+    });
     if (fresh.length === 0) {
       plogWarn(`[Collection] 队列插入：输入 ${tracks.length} 条全被去重跳过（队列已有同 id 条目）`);
       return 0;
@@ -5458,16 +5660,11 @@ export class MusicPlayer {
     }
     const insertAt: number = Math.min(at + 1, this.queue.length);
     this.queue = [...this.queue.slice(0, insertAt), ...fresh, ...this.queue.slice(insertAt)];
-    this.shuffledQueue = this.shuffle(this.queue);
+    // 随机模式下也连续播放分 P，不打乱其余歌曲。
+    const after: number = this.currentIndex + 1;
+    this.shuffledQueue = [...this.shuffledQueue.slice(0, after), ...fresh, ...this.shuffledQueue.slice(after)];
     this.syncQueue();
     this.markQueueDirty();
-    if (curId.length > 0) {
-      const dq: Track[] = this.displayQueue();
-      const idx: number = dq.findIndex((t: Track): boolean => t.id === curId);
-      if (idx >= 0) {
-        this.currentIndex = idx;
-      }
-    }
     const dedupSkipped: number = tracks.length - fresh.length;
     if (dedupSkipped > 0) {
       plogWarn(`[Collection] 队列插入：输入=${tracks.length} 去重跳过=${dedupSkipped} 实际插入=${fresh.length}`);
@@ -5477,23 +5674,65 @@ export class MusicPlayer {
     return fresh.length;
   }
 
+  /** 插到当前曲之后，保留已有的下载、分 P 信息和其他歌曲的随机顺序。 */
+  queueNext(track: Track): void {
+    const current: Track | null = this.currentTrackSnapshot();
+    if (!current) {
+      this.addToQueue(track);
+      this.notifyHint('已加入播放队列');
+      return;
+    }
+    if (track.id === current.id) {
+      this.notifyHint('这首歌是当前曲目');
+      return;
+    }
+    const target: Track = this.queue.find((t: Track): boolean => t.id === track.id) ?? track;
+    // 在播曲可能刚被移除。此时游标指向原来的前一首，移动目标时也要扣除它原占的位置。
+    const placeNext = (order: Track[]): Track[] => {
+      const rest: Track[] = order.filter((t: Track): boolean => t.id !== target.id);
+      let anchor: number = rest.findIndex((t: Track): boolean => t.id === current.id);
+      if (anchor < 0 && order === this.displayQueue()) {
+        const old: number = order.findIndex((t: Track): boolean => t.id === target.id);
+        if (old >= 0 && old <= this.currentIndex) {
+          this.currentIndex--;
+        }
+        anchor = this.currentIndex;
+      }
+      rest.splice(anchor + 1, 0, target);
+      return rest;
+    };
+    this.queue = placeNext(this.queue);
+    this.shuffledQueue = placeNext(this.shuffledQueue);
+    this.syncQueue();
+    this.markQueueDirty();
+    this.notifyHint('已排到下一首');
+  }
+
   addToQueue(track: Track): void {
     const exists: boolean = this.queue.some((t: Track): boolean => t.id === track.id);
     if (!exists) {
       this.queue = [...this.queue, track];
-      this.shuffledQueue = this.shuffle(this.queue);
+      this.shuffledQueue = [...this.shuffledQueue, track];
       this.syncQueue();
       this.markQueueDirty();
     }
-    if (this.currentIndex < 0 && this.queue.length > 0) {
+    if (this.currentIndex < 0 && this.queue.length > 0 && this.currentTrackSnapshot() === null) {
       this.currentIndex = 0;
       this.setStore(STORE_CURRENT_TRACK, this.queue[0]);
     }
   }
 
   removeFromQueue(trackId: string): void {
+    const index: number = this.displayQueue().findIndex((t: Track): boolean => t.id === trackId);
+    if (index < 0) {
+      return;
+    }
+    // 移除在播项不切歌。保留它前面的游标，播完后接原来的下一首。
+    if (index <= this.currentIndex) {
+      this.currentIndex--;
+    }
     this.queue = this.queue.filter((t: Track): boolean => t.id !== trackId);
-    this.shuffledQueue = this.shuffle(this.queue);
+    this.shuffledQueue = this.shuffledQueue.filter((t: Track): boolean => t.id !== trackId);
     this.syncQueue();
     this.markQueueDirty();
   }
@@ -5503,32 +5742,23 @@ export class MusicPlayer {
    * 把队列 from 下标条目移到 to 下标。播放中的曲目不受影响（不触碰播放器，
    * 只动顺序）；currentIndex 按当前曲 id 重对准 —— 顺序模式下 queue 顺序
    * 变化会挪动当前曲下标，不重对准会让 next/prev 走错歌。
-   * shuffledQueue 整体重洗（addToQueue / removeFromQueue 同口径：随机模式
-   * 下 upcoming 顺序随之变化，非新增行为）；立即落盘（setQueue 同款，
-   * 拖动是明确的用户操作，重启后必须保持新顺序）。
+   * 随机播放时拖动只修改本轮播放顺序，退出随机仍能回到原始顺序。
    */
   moveQueueItem(from: number, to: number): void {
     if (from < 0 || from >= this.queue.length || to < 0 || to >= this.queue.length || from === to) {
       return;
     }
-    const next: Track[] = [...this.queue];
+    const next: Track[] = this.displayQueue().slice();
     const moved: Track = next.splice(from, 1)[0];
     next.splice(to, 0, moved);
-    this.queue = next;
-    this.shuffledQueue = this.shuffle(this.queue);
+    if (this.isShuffled) {
+      this.shuffledQueue = next;
+    } else {
+      this.queue = next;
+    }
     this.syncQueue();
     this.markQueueDirty();
     this.savePlayerStateNow();
-    // currentIndex 重对准当前曲（insertToQueue 同款模板）：
-    // 顺序模式 = queue 新下标；随机模式 = 重洗后 shuffledQueue 新下标。
-    const curId: string = this.currentTrackSnapshot()?.id ?? '';
-    if (curId.length > 0) {
-      const dq: Track[] = this.displayQueue();
-      const idx: number = dq.findIndex((t: Track): boolean => t.id === curId);
-      if (idx >= 0) {
-        this.currentIndex = idx;
-      }
-    }
   }
 
   clearQueue(): void {
@@ -5571,9 +5801,12 @@ export class MusicPlayer {
       }
       const cur: Track | null = this.currentTrackSnapshot();
       if (cur) {
-        this.currentIndex = this.findIndexInDisplay(cur.id);
+        this.currentIndex = this.displayQueue().findIndex((t: Track): boolean => t.id === cur.id);
+        this.publishMetadataNow(cur);
       }
+      this.setStore(STORE_QUEUE, this.displayQueue());
     }
+    this.scheduleSessionQueue();
     this.setStore(STORE_REPEAT_MODE, mode);
     this.setStore(STORE_SHUFFLE, this.isShuffled);
     // 投播中：循环模式 best-effort 转发远端（失败仅日志，本机记账不受影响）
@@ -5802,36 +6035,11 @@ export class MusicPlayer {
   }
 
   toggleLike(track: Track): void {
-    // 这里只是翻一个布尔位：显式复制一份，不要借道 mergeTrack。
-    // mergeTrack 的职责是「把音源解析结果并回来」，用它做这件小事会把列表侧元数据
-    // 按音源侧的值重写一遍，反而容易把信息写坏。
-    const updated: Track = {
-      id: track.id,
-      title: track.title,
-      artist: track.artist,
-      coverUrl: track.coverUrl,
-      duration: track.duration,
-      videoUrl: track.videoUrl,
-      bvid: track.bvid,
-      aid: track.aid,
-      cid: track.cid,
-      upMid: track.upMid ?? '',
-      playCount: track.playCount,
-      pubdate: track.pubdate,
-      playedAt: track.playedAt ?? 0,
-      lastPosSec: track.lastPosSec ?? 0,
-      isLiked: !track.isLiked,
-      likedAt: track.likedAt,
-      audioUrl: track.audioUrl,
-      audioQuality: track.audioQuality,
-      audioBandwidth: track.audioBandwidth,
-      audioMimeType: track.audioMimeType
-    };
-    this.setStore(STORE_CURRENT_TRACK, updated);
-    // ⚠️ 同步调用，内部自己 catch 落盘失败（见 LibraryStore.persistFavoriteTracks）：
-    // 收藏是单 key，撞 8192 字节上限时会抛错。这里绝不能让它冒成 unhandled rejection ——
-    // 症状是「界面已显示收藏（isLiked 已翻 true）、重启后什么都没了」。
-    LibraryStore.toggleFavoriteTrack(updated);
+    LibraryStore.toggleFavoriteTrack(track);
+    if (this.currentTrackSnapshot()?.id !== track.id) {
+      return;
+    }
+    this.setStore(STORE_CURRENT_TRACK, track);
     // 收藏态变了：媒体中心/车机卡片的心形图标要联动
     this.updateSessionState();
   }
@@ -6015,6 +6223,16 @@ export class MusicPlayer {
   }
 
   release(): void {
+    this.commandRevision++;
+    if (this.sessionQueueTimer !== -1) {
+      clearTimeout(this.sessionQueueTimer);
+      this.sessionQueueTimer = -1;
+    }
+    this.sessionQueueDirty = false;
+    this.sessionItemIds.clear();
+    this.sessionWindowStart = -1;
+    this.sessionQueueSnapshot = '';
+    this.cancelBluetoothResume();
     // 投播收口：进程即将销毁，控制器随会话一起释放（不恢复本机播放）
     this.teardownCast(false);
     // 退出兜底——播放快照落盘。onDestroy / onBackground 都不保证

@@ -7,8 +7,7 @@
  *     行首以定宽 Blank 让出（NAV_BACK_SIZE + NAV_TITLE_GAP，NavTitleRow 同口径）；
  *   · 搜索框与首页入口框（HomePage.SearchEntryRow）同款样式：放大镜 +
  *     占位文案 + 胶囊底（bg_card + 0.5 分隔线描边），内芯换成真输入
- *     TextInput —— 搜索不分「视频 / UP主」两类：一次搜索两类结果并发返回，
- *     UP 主以横滑卡片行展示在视频列表上方（见 SearchPage）；
+ *     TextInput，视频、UP 主和歌单分别展示；
  *     首页版 44 高，此处缩短为 36 适配 56 高标题栏行；
  *   · defaultFocus(true)：push 进页自动聚焦弹键盘（入口式搜索框的承接），
  *     SearchPage 侧另有延迟 requestFocus 兜底（NavDestination 动态挂载时
@@ -41,8 +40,7 @@ const SEARCH_BOX_RADIUS_VP: number = 18;
 /**
  * 搜索行（'Search' 二级页 titleBar 的 stackBuilder，56 锁高）：
  * HDS 返回键让位 + 首页同款胶囊搜索框（真输入 TextInput）。
- * 不设搜索按钮（用户口径「看着多余」）：提交搜索走键盘
- * onSubmit，搜索框不损失任何能力。
+ * 键盘和放大镜都可提交，不额外占用输入宽度。
  */
 @Component
 export struct SearchInputBar {
@@ -63,8 +61,18 @@ export struct SearchInputBar {
         Row({ space: 8 }) {
           SymbolGlyph($r('sys.symbol.magnifyingglass'))
             .fontSize(16)
-            .height(16)
+            .width(32)
+            .height(36)
+            .responseRegion({ x: -4, y: -4, width: 40, height: 44 })
             .fontColor([$r('app.color.text_secondary')])
+            .accessibilityText('搜索')
+            .onClick((): void => {
+              if (this.keyword.trim().length > 0) {
+                TabScrollerHolder.searchSubmit();
+              } else {
+                this.getUIContext().getFocusController().requestFocus('searchSubPageInput');
+              }
+            })
           TextInput({
             text: this.keyword,
             placeholder: '搜索歌曲、歌单、UP主'
@@ -101,8 +109,10 @@ export struct SearchInputBar {
                 .fontSize(14)
                 .fontColor([$r('app.color.text_secondary')])
             }
-            .width(24)
-            .height(24)
+            .width(32)
+            .height(36)
+            .accessibilityText('清空搜索')
+            .responseRegion({ x: -4, y: -4, width: 40, height: 44 })
             .onClick((): void => {
               // 程序置空不触发 onChange：reset 必须自己调
               this.keyword = '';
@@ -115,7 +125,7 @@ export struct SearchInputBar {
         .borderRadius(SEARCH_BOX_RADIUS_VP)
         .backgroundColor($r('app.color.bg_card'))
         .border({ width: 0.5, color: $r('app.color.bg_divider') })
-        .padding({ left: 12, right: 12 })
+        .padding({ left: 4, right: this.keyword.length > 0 ? 4 : 12 })
         .alignItems(VerticalAlign.Center)
       }
       .width('100%')

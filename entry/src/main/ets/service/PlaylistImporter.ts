@@ -25,9 +25,10 @@
  * 应用退后台/锁屏后进程不被系统挂起，任务继续在后台跑；任务结束即撤销申报。
  */
 
+import { isChartTrack } from './MusicRoam';
 import { HttpUtil } from '../utils/HttpUtil';
 import { decodeHtmlEntities, parseDurationText, stripHtmlTags, toHttpsUrl } from '../utils/TextUtil';
-import { BiliApiError, SearchResponse, SearchResultItem, searchVideo, searchVideoByHtml } from '../api/BilibiliApi';
+import { BiliApiError, SearchResponse, SearchResultItem, fillSearchStats, searchVideo, searchVideoByHtml } from '../api/BilibiliApi';
 import { buildTrack, slimTrack, Track, Playlist } from '../model/MusicModels';
 import { sleep } from '../utils/AsyncUtil';
 import { normalizeForMatch } from '../utils/TrackDedup';
@@ -47,6 +48,10 @@ import { BackgroundPlayback } from './BackgroundPlayback';
 
 /** 外部平台的一首歌（获取工序的统一输出，匹配工序的输入） */
 export interface ExternalSong {
+  /** 榜单原始名次，搜索过滤后仍保留。 */
+  rank?: number;
+  /** B 站原生榜单已知 BV，外部歌单匹配成功后也可复用。 */
+  track?: Track;
   title: string;
   /** 多歌手用 `/` 连接，空串 = 未知 */
   artist: string;
@@ -531,7 +536,7 @@ export async function fetchQqPlaylist(id: string): Promise<ExternalPlaylist> {
  * 搜索结果 → Track（SearchPage.mapSearch 同构，方案 §4 建议的公共层复用）。
  * 与页面私有版唯一差异：标题剥 <em> 高亮用 TextUtil.stripHtmlTags（同一实现）。
  */
-function mapSearchResultToTrack(item: SearchResultItem): Track {
+export function mapSearchResultToTrack(item: SearchResultItem): Track {
   return buildTrack({
     id: item.bvid,
     bvid: item.bvid,
@@ -540,8 +545,11 @@ function mapSearchResultToTrack(item: SearchResultItem): Track {
     artist: item.author,
     upMid: item.mid !== undefined ? String(item.mid) : '',
     coverUrl: toHttpsUrl(item.pic),
-    duration: parseDurationText(item.duration),
+    category: item.typename,
+    duration: parseDurationText(String(item.duration ?? '')),
     playCount: item.play,
+    favoriteCount: item.favorites,
+    likeCount: item.like,
     pubdate: item.pubdate ?? 0
   });
 }
@@ -761,9 +769,16 @@ function matchTitleTier(songTitle: string, videoTitle: string): TitleMatch {
  * 三级标题匹配（A5 / B4 / C3）+ 子歌手逐个比 + 版本一致性校验。
  * 返回 SCORE_OUT 表示标题对不上任何一档。
  */
-function scoreCandidate(song: ExternalSong, item: SearchResultItem): number {
+function scoreCandidate(song: ExternalSong, item: SearchResultItem, playback: boolean): number {
   const videoTitle: string = stripHtmlTags(item.title);
-  const m: TitleMatch = matchTitleTier(song.title, videoTitle);
+  let m: TitleMatch = matchTitleTier(song.title, videoTitle);
+  // 韩国榜单常同时列出韩文名和英文名，B 站有时只写英文名。
+  if (m.base === SCORE_OUT && song.rank && /[가-힣]/.test(song.title)) {
+    const alias: RegExpMatchArray | null = song.title.match(/\(([A-Za-z][^()]{2,})\)$/);
+    if (alias && !/feat\.|ver\.|live|remix|explicit/i.test(alias[1])) {
+      m = matchTitleTier(alias[1], videoTitle);
+    }
+  }
   if (m.base === SCORE_OUT) {
     return SCORE_OUT;
   }
@@ -773,7 +788,7 @@ function scoreCandidate(song: ExternalSong, item: SearchResultItem): number {
   const nvAll: string = normalizeForMatch(song.artist);
   let artistHit: boolean = nvAll.length > 0 && (nv.indexOf(nvAll) >= 0 || nvAuthor.indexOf(nvAll) >= 0);
   if (!artistHit) {
-    const subs: string[] = splitArtists(song.artist);
+    const subs: string[] = splitArtists(song.rank ? song.artist.replace(/[()]/g, ',') : song.artist);
     for (let i: number = 0; i < subs.length; i++) {
       const na: string = normalizeForMatch(subs[i]);
       if (na.length >= 2 && (nv.indexOf(na) >= 0 || nvAuthor.indexOf(na) >= 0)) {
@@ -781,6 +796,23 @@ function scoreCandidate(song: ExternalSong, item: SearchResultItem): number {
         break;
       }
     }
+  }
+  // 短英文歌名不能只做子串匹配，例如 With 会误命中 Without。
+  const head: string = coreTitle(song.title).trim().toLowerCase();
+  if (song.rank && /^[a-z0-9]{1,5}$/.test(head) && indexOfStandalone(videoTitle.toLowerCase(), head) < 0) {
+    return SCORE_OUT;
+  }
+  // 《晴天娃娃》不能靠包含《晴天》胜出。只检查标题中明确圈出的歌名。
+  const quoted: RegExpMatchArray | null = videoTitle.match(/《([^《》]+)》/);
+  if (song.rank && quoted && head && normalizeForMatch(quoted[1]).startsWith(normalizeForMatch(head)) &&
+    normalizeForMatch(coreTitle(quoted[1])) !== normalizeForMatch(head) &&
+    !normalizeForMatch(videoTitle.replace(quoted[0], '')).includes(normalizeForMatch(head)) &&
+    !versionTagsOf(quoted[1]).length) {
+    return SCORE_OUT;
+  }
+  if ((song.rank && (!artistHit || !isChartTrack(mapSearchResultToTrack(item)))) ||
+    (playback && song.artist.length > 0 && !artistHit)) {
+    return SCORE_OUT;
   }
   if (artistHit) {
     score += 2;
@@ -808,6 +840,11 @@ function scoreCandidate(song: ExternalSong, item: SearchResultItem): number {
       break;
     }
   }
+  // 榜单点播要保留指定版本，不能让热门原版替换榜单里的现场或混音。
+  if (song.rank && !shared && sv.some((v: string): boolean =>
+    ['live', 'remix', '现场版', '伴奏', 'instrumental', '翻唱', 'cover'].includes(v))) {
+    return SCORE_OUT;
+  }
   if (sv.length > 0 && !shared) {
     score -= 2;
   } else if (cv.length > 0 && sv.length === 0) {
@@ -831,7 +868,8 @@ function scoreCandidate(song: ExternalSong, item: SearchResultItem): number {
 
 interface ScoredCandidate {
   score: number;
-  play: number;
+  source: number;
+  popularity: number;
   item: SearchResultItem;
 }
 
@@ -840,59 +878,145 @@ interface ScoredCandidate {
  * 只保留标题至少命中一档的（score > SCORE_OUT），其余视为不相关。
  * 导入任务与单曲播放匹配（matchSongForPlayback）共用同一套打分口径。
  */
-function scoreCandidates(song: ExternalSong, list: SearchResultItem[]): ScoredCandidate[] {
+function scoreCandidates(song: ExternalSong, list: SearchResultItem[], playback: boolean = false): ScoredCandidate[] {
   const scored: ScoredCandidate[] = [];
   for (let i = 0; i < list.length; i++) {
-    const score: number = scoreCandidate(song, list[i]);
+    const score: number = scoreCandidate(song, list[i], playback);
     if (score > SCORE_OUT) {
-      const c: ScoredCandidate = { score: score, play: list[i].play, item: list[i] };
+      const c: ScoredCandidate = { score: score, source: 0, popularity: 0, item: list[i] };
       scored.push(c);
     }
   }
   return scored;
 }
 
-/**
- * 按打分排序：分高优先；同分优先播放量高的（方案 §3.2，matchOne / 单曲匹配共用）。
- */
-function sortScored(scored: ScoredCandidate[]): void {
-  scored.sort((a: ScoredCandidate, b: ScoredCandidate): number => {
-    if (b.score !== a.score) {
-      return b.score - a.score;
+// 只在歌名、歌手和版本已对上的候选之间比较来源。自制标记本身不能证明官方身份。
+function sourcePriority(song: ExternalSong, item: SearchResultItem): number {
+  const title: string = stripHtmlTags(item.title).normalize('NFKC').toLowerCase();
+  const requested: string = song.title.normalize('NFKC').toLowerCase();
+  const variants: RegExp[] = [
+    /翻唱|翻弹|改编|填词|\bcover\b/, /伴奏|消音|纯音乐|卡拉ok|instrumental|karaoke/,
+    /变速|加速|降速|升调|降调|慢速|重低音|加快|夜核|remix|sped up|slowed|\bdj\b/,
+    /现场|演唱会|直拍|饭拍|\blive\b|fancam/, /ai翻|ai版|合成声|人声分离|动态谱|鼓谱|钢琴版|吉他版/
+  ];
+  if (variants.some((re: RegExp): boolean => re.test(title) && !re.test(requested)) ||
+    (['翻唱', 'AI音乐', '演奏', '音乐现场'].includes(item.typename ?? '') &&
+      !variants.some((re: RegExp): boolean => re.test(requested)))) {
+    return 0;
+  }
+  const author: string = normalizeForMatch(item.author).replace(/(?:官方账号|官方频道|官方|official|vevo)$/, '');
+  const singer: boolean = author.length >= 2 && (author === normalizeForMatch(song.artist) ||
+    splitArtists(song.artist.replace(/[()（）]/g, ',')).some((part: string): boolean =>
+      author === normalizeForMatch(part)));
+  const label: boolean = /^(?:华纳音乐|环球音乐|索尼音乐|滚石唱片|滚石音乐|杰威尔音乐|相信音乐|华研国际音乐|smtown|jypentertainment|hybelabels|ygentertainment|1thek)(?:中国|台湾|香港|华语|娱乐|china)?$/i.test(author);
+  const edited: boolean = /非官方|搬运|转载|自制|重制|修复|混剪|粉丝|应援|饭制|unofficial|fan[\s-]?made/i.test(title + ' ' + item.author);
+  const audio: boolean = /官方(?:音源|音频)|official (?:audio|lyric)/.test(title);
+  const mv: boolean = (item.typename === 'MV' && !audio) || /(?:^|[^a-z])(?:m\/?v|music video|official video)(?![a-z])/.test(title);
+  const publisher: boolean = !edited && item.copyright !== 2 && (singer || label);
+  if (publisher) {
+    return mv ? 5 : 4;
+  }
+  // 投稿标题标注的官方版本是次一级线索，不能挤掉歌手或厂牌自己发布的音源。
+  if (!edited && /官方|official|공식/.test(title)) {
+    if (mv) {
+      return 3;
     }
-    return b.play - a.play;
+    if (/音源|音频|原声|歌词|audio|lyric/.test(title)) {
+      return 2;
+    }
+  }
+  return 1;
+}
+
+async function sortScored(song: ExternalSong, scored: ScoredCandidate[], playback: boolean): Promise<void> {
+  const eligible: ScoredCandidate[] = scored.filter((c: ScoredCandidate): boolean => c.score >= SCORE_WEAK);
+  if (playback && eligible.length > 1) {
+    await fillSearchStats(eligible.map((c: ScoredCandidate): SearchResultItem => c.item), true);
+  }
+  for (const c of eligible) {
+    const item: SearchResultItem = c.item;
+    c.source = playback ? sourcePriority(song, item) : 0;
+    // 两项等权取对数，播放量量级大，直接相加会淹没收藏。
+    c.popularity = Math.log1p(Math.max(0, item.play || 0)) + Math.log1p(Math.max(0, item.favorites || 0));
+  }
+  scored.sort((a: ScoredCandidate, b: ScoredCandidate): number => {
+    if (playback) {
+      const qualified: number = Number(b.score >= SCORE_WEAK) - Number(a.score >= SCORE_WEAK);
+      if (qualified !== 0) {
+        return qualified;
+      }
+      return b.source - a.source || b.popularity - a.popularity || b.score - a.score;
+    }
+    return b.score - a.score || b.item.play - a.item.play;
   });
 }
 
-/**
- * 单曲播放匹配（网易云歌单预览页点歌即播用）：
- * 搜「歌名 歌手」→（零结果回落纯歌名）→ 打分取最优，最优 < SCORE_WEAK 返回 null。
- * 与导入任务（ImportTaskManager）同一套打分体系，但**无任务态、无节流、无轮内缓存**：
- * 每次点击即时发 1~2 次 searchVideo（命中风控自动降级 HTML 搜索页一次），
- * 由调用方做单飞互斥（matchingIndex）控制请求频率。
- */
+// 预览、手点和连播共用同一个在途匹配。只缓存曲目信息，播放地址始终由播放器解析。
+const matching: Map<string, Promise<Track | null>> = new Map<string, Promise<Track | null>>();
+
 export async function matchSongForPlayback(song: ExternalSong): Promise<Track | null> {
+  if (song.track?.bvid) {
+    return song.track;
+  }
+  const key: string = JSON.stringify([song.title, song.artist, String(song.durationSec), song.rank ? 'chart' : 'list']);
+  const pending: Promise<Track | null> | undefined = matching.get(key);
+  if (pending) {
+    return await pending;
+  }
+  const request: Promise<Track | null> = findPlaybackTrack(song);
+  matching.set(key, request);
+  try {
+    return await request;
+  } finally {
+    matching.delete(key);
+  }
+}
+
+async function findPlaybackTrack(song: ExternalSong): Promise<Track | null> {
   let keyword: string = song.title;
   if (song.artist.length > 0) {
     keyword = `${song.title} ${song.artist}`;
   }
+  if (song.rank) {
+    const artist: string = primaryArtist(song.artist);
+    const alias: RegExpMatchArray | null = artist.match(/\(([A-Za-z][^()]+)\)/);
+    const titleAlias: RegExpMatchArray | null = song.title.match(/[가-힣].*?\(([A-Za-z][^()]+)\)$/);
+    const title: string = titleAlias && !/feat\.|ver\.|live|remix|explicit/i.test(titleAlias[1]) ?
+      titleAlias[1] : song.title;
+    keyword = title + ' ' + (alias ? alias[1] : artist);
+  }
   let list: SearchResultItem[] = await searchSingleWithFallback(keyword);
-  if (list.length === 0 && song.artist.length > 0) {
+  if (!song.rank && list.length === 0 && song.artist.length > 0) {
     list = await searchSingleWithFallback(song.title);
   }
-  let scored: ScoredCandidate[] = scoreCandidates(song, list);
-  if (scored.length === 0) {
+  let scored: ScoredCandidate[] = scoreCandidates(song, list, true);
+  let searchedAgain: boolean = false;
+  if (!scored.some((c: ScoredCandidate): boolean => c.score >= SCORE_WEAK)) {
     // 双语标题整串召回差，中文段 + 第一歌手再召回一次（matchOne 同款，只在失败分支触发）
     const alt: string = fallbackKeyword(song);
     if (alt.length > 0 && alt !== keyword && alt !== song.title) {
+      searchedAgain = true;
       const altList: SearchResultItem[] = await searchSingleWithFallback(alt);
-      scored = scoreCandidates(song, altList);
+      scored = scoreCandidates(song, altList, true);
     }
+  }
+  // 普通热搜有时只有翻唱和搬运。只有榜单首轮缺少可靠发布者时才补查，保留原候选。
+  if (song.rank && !searchedAgain && !versionTagsOf(song.title).length &&
+    !scored.some((c: ScoredCandidate): boolean => c.score >= SCORE_WEAK && sourcePriority(song, c.item) >= 4)) {
+    const more: SearchResultItem[] = await Promise.race<SearchResultItem[]>([
+      searchVideo(keyword + ' MV', 1, 20, true)
+        .then((result: SearchResponse): SearchResultItem[] => result.result ?? [])
+        .catch((): SearchResultItem[] => []),
+      sleep(1500).then((): SearchResultItem[] => [])
+    ]);
+    const seen: Set<string> = new Set<string>(list.map((item: SearchResultItem): string => item.bvid));
+    const extra: SearchResultItem[] = more.filter((item: SearchResultItem): boolean => !seen.has(item.bvid));
+    scored = scored.concat(scoreCandidates(song, extra, true));
   }
   if (scored.length === 0) {
     return null;
   }
-  sortScored(scored);
+  await sortScored(song, scored, true);
   if (scored[0].score < SCORE_WEAK) {
     return null;
   }
@@ -1602,6 +1726,12 @@ export class ImportTaskManager {
    */
   private async matchOne(item: ImportItem): Promise<void> {
     const song: ExternalSong = item.song;
+    if (song.track?.bvid) {
+      item.candidates = [song.track];
+      item.chosen = song.track;
+      item.status = ImportItemStatus.STRONG;
+      return;
+    }
     let keyword: string = song.title;
     if (song.artist.length > 0) {
       keyword = `${song.title} ${song.artist}`;
@@ -1629,8 +1759,8 @@ export class ImportTaskManager {
       item.failReason = list.length === 0 ? '没有搜到相关视频' : '没有找到足够相似的版本';
       return;
     }
-    // 分高优先；同分优先播放量高的（sortScored，与单曲播放匹配共用）
-    sortScored(scored);
+    // 榜单导入与点播采用相同的音源优先级。普通文件导入保留相似度优先。
+    await sortScored(song, scored, !!song.rank);
     const candidates: Track[] = [];
     const topN: number = Math.min(3, scored.length);
     for (let i: number = 0; i < topN; i++) {

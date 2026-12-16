@@ -38,8 +38,6 @@ import {
   STORE_SAFE_BOTTOM,
   STORE_SAFE_TOP,
   STORE_ITEM_DISPLAY_STYLE,
-  RESUME_MIN_SEC,
-  RESUME_TAIL_SEC,
   CONTENT_END_OFFSET,
   STORE_THEME_PRIMARY,
   STORE_THEME_SURFACE,
@@ -61,8 +59,6 @@ import { NavTitleRow } from '../components/NavTitleRow';
 import { handleSubPageBackPress } from '../utils/SubPageBackPress';
 import { TopGradientBlurOverlay, TopBlurProgressUpdater } from '../components/TopGradientBlurOverlay';
 import { MaterialTokens } from '../common/style/MaterialTokens';
-import { skipOutroSecOf } from '../service/IntroSkipStore';
-import { AppPreferences } from '../preferences/AppPreferences';
 
 /**
  * 标题栏按钮行（播放全部 / 清空）固定高：padding 4/8 + 按钮 32 = 44。
@@ -256,32 +252,9 @@ export struct RecentPage {
     this.trackPairs.sync();
   }
 
-  /**
-   * 条目「上次听到 x:xx」文案（位置记忆）。
-   * 显示条件与续播阈值（MusicPlayer.playRecentFromHistory）完全一致：
-   * ≥ RESUME_MIN_SEC 且距结尾 ≥ RESUME_TAIL_SEC —— 显示的就是会续播的位置；
-   * 听完重置为 0 / 没听够 / 临近结尾 / 旧数据无字段 → 空串不渲染。
-   */
   private heardTextOf(t: Track): string {
-    // 「续播」总开关关闭时不显示：显示的就是会续播的位置，关闭后点击也
-    // 从头播，提示留着只会误导（位置记录仍在，重新打开开关即恢复显示）
-    if (!AppPreferences.getSettings().resumeFromProgress) {
-      return '';
-    }
-    const pos: number = t.lastPosSec ?? 0;
-    if (pos < RESUME_MIN_SEC) {
-      return '';
-    }
-    const dur: number = t.duration > 0 ? t.duration : 0;
-    // 片尾限定感知：限定点（时长 − 片尾秒数）即该曲「有效结尾」，
-    // 与 rememberedStartSec 续播判定同口径 —— 限定区位置不续播，
-    // 也不显示（显示的就是会续播的位置）。
-    // outroSec = 0 时退化为既有 RESUME_TAIL_SEC 判定，无限定歌曲零影响。
-    const tailGuardSec: number = Math.max(RESUME_TAIL_SEC, skipOutroSecOf(t.id));
-    if (dur > 0 && pos > dur - tailGuardSec) {
-      return '';
-    }
-    return `上次听到 ${formatDurationText(pos)}`;
+    const pos: number = MusicPlayer.resumePosition(t, t.lastPosSec ?? 0);
+    return pos > 0 ? `上次听到 ${formatDurationText(pos)}` : '';
   }
 
   private toast(message: string, duration: number): void {
@@ -291,6 +264,10 @@ export struct RecentPage {
   /** 「⋯」标准菜单项（bindMenu + MenuElement 数组） */
   private trackMenuItems(track: Track): MenuElement[] {
     return [
+      {
+        value: '下一首播放',
+        action: (): void => { this.player.queueNext(track); }
+      },
       {
         value: '加入队列',
         action: (): void => {

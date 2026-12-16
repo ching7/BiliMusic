@@ -1,8 +1,7 @@
 /**
  * 播放列表（队列）弹层内容（共享组件）。
  *
- * 由 PlayerPage 的 bindSheet 挂载（底栏 PlayBar 不带队列按钮，
- * 队列入口只剩播放页控制栏的「播放列表」键）。
+ * 首页「列表」和播放页弹层使用同一份实际播放顺序。
  *
  * 长按拖动排序：LazyForEach.onMove 官方拖拽路线（长按 ≥500ms 浮起，
  * 拖到列表边缘自动滚动，松手落位动画）；落手双写 —— 本地 queueSource.move
@@ -17,8 +16,10 @@
 
 import { Track, RepeatMode } from '../model/MusicModels';
 import { MusicPlayer } from '../player/MusicPlayer';
-import { toThumbUrl } from '../utils/TextUtil';
+import { compactPlaybackTitle, toThumbUrl } from '../utils/TextUtil';
 import { ArrayDataSource } from '../utils/ArrayDataSource';
+import { SearchBox } from './SearchBox';
+import { filterTracksByKeyword } from '../utils/TrackFilter';
 import { CoverImage } from './CoverImage';
 import { showConfirm } from './AppAlertDialog';
 import { STORE_CURRENT_TRACK, STORE_QUEUE, STORE_REPEAT_MODE, STORE_THEME_PRIMARY } from '../common/Constants';
@@ -78,16 +79,21 @@ export struct QueueSheet {
   // 队列经 MusicPlayer.syncQueue() 整表重赋值（从不原地改），@Watch 触发即整表重载
   @StorageLink(STORE_QUEUE) @Watch('onQueueChanged') queue: Track[] = [];
   @StorageLink(STORE_CURRENT_TRACK) currentTrack: Track | null = null;
-  @StorageLink(STORE_REPEAT_MODE) repeatMode: RepeatMode = RepeatMode.NONE;
+  @StorageLink(STORE_REPEAT_MODE) @Watch('scheduleScrollToCurrent') repeatMode: RepeatMode = RepeatMode.NONE;
   /**
    * 宿主的弹层开关：点条目 / 清空后由本组件置 false 关闭。
    * @Watch 双覆盖之一：bindSheet 内容复用（关闭不销毁）时 aboutToAppear 不会
    * 再次触发，靠这里在每次「打开」瞬间重新定位到当前曲。
    */
   @Link @Watch('onShowSheetChanged') showSheet: boolean;
+  // 由列表页嵌入时沿用相同的排序、查找和播放逻辑，点歌后留在列表。
+  inlineScroller?: Scroller;
+  @Prop bottomInset: number = 0;
   /** 主题色主色：弹层内图标 / 当前曲目高亮跟随切色刷新 */
   @StorageProp(STORE_THEME_PRIMARY) themePrimary: string = '#FB7299';
 
+  @State keyword: string = '';
+  @State resultCount: number = 0;
   private player: MusicPlayer = MusicPlayer.getInstance();
   /** LazyForEach 数据源：reload 整表替换（队列每变必整表重赋值，无局部刷新需求） */
   private queueSource: ArrayDataSource<Track> = new ArrayDataSource<Track>([]);
@@ -97,7 +103,10 @@ export struct QueueSheet {
   private scrollTimerId: number = -1;
 
   aboutToAppear(): void {
-    this.queueSource.reload(this.queue);
+    if (this.inlineScroller) {
+      this.listScroller = this.inlineScroller;
+    }
+    this.onQueueChanged();
     // @Watch 双覆盖之二：bindSheet builder 在 showSheet 已为 true 后才创建，
     // 首次打开 @Watch 不触发，靠这里兜底定位。
     this.scheduleScrollToCurrent();
@@ -111,12 +120,30 @@ export struct QueueSheet {
   }
 
   private onQueueChanged(): void {
-    this.queueSource.reload(this.queue);
+    // move 会原地 splice。给弹层单独的数组，避免播放器收到拖动事件时再次移动同一项。
+    const rows: Track[] = this.keyword.trim().length > 0
+      ? filterTracksByKeyword(this.queue, this.keyword) : this.queue.slice();
+    if (this.queue.length === 0 && this.keyword.length > 0) {
+      this.keyword = '';
+    }
+    this.resultCount = rows.length;
+    this.queueSource.reload(rows);
+  }
+
+  private search(value: string): void {
+    const hadRows: boolean = this.resultCount > 0;
+    this.keyword = value;
+    this.onQueueChanged();
+    if (value.trim().length === 0) {
+      this.scheduleScrollToCurrent();
+    } else if (hadRows && this.resultCount > 0) {
+      this.listScroller.scrollToIndex(0);
+    }
   }
 
   private onShowSheetChanged(): void {
     if (this.showSheet) {
-      this.scheduleScrollToCurrent();
+      this.search('');
     }
   }
 
@@ -147,7 +174,7 @@ export struct QueueSheet {
     this.scrollTimerId = setTimeout((): void => {
       this.scrollTimerId = -1;
       const idx: number = this.currentIndex();
-      if (idx >= 0) {
+      if (idx >= 0 && this.keyword.trim().length === 0) {
         this.listScroller.scrollToIndex(idx, false, ScrollAlign.CENTER);
       }
     }, 100);
@@ -189,7 +216,7 @@ export struct QueueSheet {
       confirmText: '清除',
       onConfirm: (): void => {
         this.player.clearQueue();
-        this.showSheet = false;
+        if (!this.inlineScroller) { this.showSheet = false; }
         this.toast('播放列表已清除');
       }
     });
@@ -208,8 +235,10 @@ export struct QueueSheet {
   build() {
     Column() {
       Row() {
-        Text(`播放列表(${this.queue.length})`)
+        Text(this.keyword.trim() ? '匹配 ' + this.resultCount + ' / ' + this.queue.length : (this.inlineScroller ? this.queue.length + ' 首' : '播放列表(' + this.queue.length + ')'))
           .fontSize(18)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
           .fontWeight(FontWeight.Bold)
           .fontColor($r('sys.color.font_primary'))
         Blank().layoutWeight(1)
@@ -224,17 +253,22 @@ export struct QueueSheet {
         }
         .padding({ left: 12, right: 12, top: 4, bottom: 4 })
         .borderRadius(12)
+        .responseRegion({ x: 0, y: -8, width: '100%', height: 40 })
+        .focusable(true)
+        .defaultFocus(!this.inlineScroller)
+        .accessibilityText('切换播放模式，当前' + repeatLabelOf(this.repeatMode))
         .backgroundColor($r('sys.color.background_secondary'))
         .onClick((): void => {
           this.cycleRepeat();
         })
         // 清除列表：放在标题行最右侧（原关闭按钮的位置）。
         // 队列为空时不渲染 —— 没有东西可清，留一个能点的按钮只会让人以为坏了。
-        if (this.queue.length > 0) {
+        if (this.queue.length > 0 && this.keyword.trim().length === 0) {
           Text('清除列表')
             .fontSize(13)
             .fontColor(this.themePrimary)
             .padding({ left: 10, right: 2, top: 4, bottom: 4 })
+            .responseRegion({ x: 0, y: -7, width: '100%', height: 40 })
             .onClick((): void => {
               this.confirmClearQueue();
             })
@@ -243,9 +277,36 @@ export struct QueueSheet {
       .width('100%')
       .padding({ left: 24, right: 24, top: 16, bottom: 12 })
 
-      if (this.queue.length === 0) {
+      if (this.queue.length > 0) {
+        Row({ space: 12 }) {
+          SearchBox({
+            placeholder: '搜索歌名或歌手',
+            autoFocus: false,
+            keyword: this.keyword,
+            clearVisible: this.keyword.length > 0,
+            onKeywordChange: (value: string): void => { this.search(value); },
+            onClear: (): void => { this.search(''); }
+          })
+            .layoutWeight(1)
+          if (this.currentIndex() >= 0) {
+            Button('定位当前', { type: ButtonType.Normal })
+              .backgroundColor(Color.Transparent)
+              .fontColor(this.themePrimary)
+              .fontSize(13)
+              .padding(0)
+              .height(40)
+              .onClick((): void => {
+                this.getUIContext().getFocusController().clearFocus();
+                this.search('');
+              })
+          }
+        }
+        .width('100%')
+        .padding({ left: 24, right: 24, bottom: 8 })
+      }
+      if (this.queue.length === 0 || this.resultCount === 0) {
         Column() {
-          Text('暂无歌曲')
+          Text(this.queue.length === 0 ? '暂无歌曲' : '没有匹配的歌曲')
             .fontSize(14)
             .fontColor($r('sys.color.font_secondary'))
         }
@@ -272,9 +333,10 @@ export struct QueueSheet {
                 // 40vp 显示位按 2x 请求图床缩略图；加载中 / 失败由 CoverImage 兜浅粉占位
                 CoverImage({ url: toThumbUrl(track.coverUrl, 80), imgWidth: 40, imgHeight: 40, imgRadius: 6 })
                 Column({ space: 2 }) {
-                  Text(track.title)
-                    .fontSize(14)
-                    .fontColor($r('sys.color.font_primary'))
+                  Text(compactPlaybackTitle(track.title) || track.title)
+                    .fontSize(15)
+                    .fontWeight(track.id === this.currentTrackId() ? FontWeight.Bold : FontWeight.Normal)
+                    .fontColor(track.id === this.currentTrackId() ? this.themePrimary : $r('sys.color.font_primary'))
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                   Text(track.artist)
@@ -291,15 +353,16 @@ export struct QueueSheet {
                     .fontSize(14)
                     .fontColor([$r('sys.color.font_secondary')])
                 }
-                .width(28)
-                .height(28)
+                .width(44)
+                .height(44)
+                .accessibilityText('从播放列表移除' + track.title)
                 .justifyContent(FlexAlign.Center)
                 .onClick((): void => {
                   this.player.removeFromQueue(track.id);
                 })
               }
               .width('100%')
-              .padding({ left: 24, right: 12, top: 8, bottom: 8 })
+              .padding({ left: 20, right: 4, top: 8, bottom: 8 })
             }
             .onClick((): void => {
               // 点**当前曲** = 续播/暂停切换，不从头重播。
@@ -310,20 +373,21 @@ export struct QueueSheet {
               } else {
                 this.player.playTrack(track);
               }
-              this.showSheet = false;
+              if (!this.inlineScroller) { this.showSheet = false; }
             })
           }, (track: Track): string => track.id)
           // 长按拖动排序（见 onItemMove）：onMove 是长按手势（≥500ms），
           // 与短按 onClick 点播 / xmark 移除共存不互踩。
-          .onMove((from: number, to: number): void => {
-            this.onItemMove(from, to);
-          })
+          .onMove(this.keyword.trim().length === 0
+            ? (from: number, to: number): void => { this.onItemMove(from, to); }
+            : undefined)
         }
         .width('100%')
         .layoutWeight(1)
         .scrollBar(BarState.Auto)
         .edgeEffect(EdgeEffect.Spring)
         .cachedCount(8)
+        .contentEndOffset(this.bottomInset)
       }
     }
     .width('100%')

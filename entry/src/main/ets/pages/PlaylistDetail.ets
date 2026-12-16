@@ -928,11 +928,15 @@ export struct PlaylistDetail {
   /**
    * 曲目「⋯」菜单（bindMenu + MenuElement 数组）。
    *
-   * 顺序刻意为「加入队列 / 下载 / 从歌单移除」：破坏性的移除放**最后**，
+   * 顺序为「下一首播放 / 加入队列 / 下载 / 从歌单移除」：破坏性的移除放**最后**，
    * 用户扫一眼就能把安全操作与不可逆操作分开，减少误触。
    */
   private trackMenuItems(track: Track): MenuElement[] {
     return [
+      {
+        value: '下一首播放',
+        action: (): void => { this.player.queueNext(track); }
+      },
       {
         value: '加入队列',
         action: (): void => {

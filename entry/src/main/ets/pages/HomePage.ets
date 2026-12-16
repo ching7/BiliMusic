@@ -6,13 +6,8 @@
  *     左「BiliMusic」大标题 + 右上 HDS 搜索按钮（滚动出头部后浮现）。
  *   · 滚动内容头部（本页 List 的头部条目，随内容滚出视口）：
  *     入口式搜索框（点击 push 搜索二级页）。
- *   · 搜索框下方：快捷卡行（HomeQuickCards）—— 最近播放卡（点播放 = 播放全部最近、点卡进最近播放页）+
- *     收藏歌单卡（歌单 ⋯ 菜单「加入首页」自选，点播放 = 整单起播、点卡进
- *     歌单），最多 5 卡横滑；数据经 STORE_LIBRARY_REV 驱动重灌。
- *     外观设置「首页快捷卡」开关（showHomeCards 镜像）可整行隐藏，
- *     隐藏时 chips 触栏阈值经 tabsFlipVp 同步收缩。
- *   · 卡行下方：分类 chip 条（HomeCategoryChips：推荐 / 热歌榜 / 音乐中心 /
- *     热门歌单）+ 随所选 tab 显示对应数据源的条目列表。
+ *   · 搜索框下方共用随机漫游和此刻听卡片。最近播放和自选歌单在分类行内切换，
+ *     读取本机媒体库，离线也能浏览。加载占位和空态只占用分类行下方的区域。
  *
  * 入口搜索框是**入口**不是输入框：真输入在 'Search' 二级页（push 后自动聚焦）。
  *
@@ -22,8 +17,7 @@
  *
  * B 站数据源里本页占两个，分页能力各不相同（对照实验结论，细节见
  * api/BilibiliApi.ts 的注释）：
- *   · 推荐     —— 首屏 index/top/rcmd（30 条，重复调用返回同一批）+ popular pn=1；
- *                 翻页必须走 feed/rcmd 的 fresh_idx（每页约 17 条新内容）
+ *   · 推荐     —— 音乐区作品 + 音乐中心曲目，按 BV 号去重，翻页仅取音乐中心。
  *   · 音乐中心 —— 新歌榜（最新发布，固定 18 条）置顶 + 综合榜（热歌，真分页 pn）随后
  * 把「不能分页的源」硬接成上拉加载，得到的就是「一直加载却永远同一批」，所以分开处理。
  * 「下拉刷新 + 上拉加载更多」机制见 build 内注释（骨架接管）。
@@ -43,21 +37,23 @@
 import * as BilibiliApi from '../api/BilibiliApi';
 import {
   PopularVideo,
-  MusicCenterItem,
-  MusicCenterRelatedArchive
+  MusicCenterItem
 } from '../api/BilibiliApi';
 import { Playlist, Track, VideoDetail, buildTrack, ITEM_DISPLAY_LIST, ITEM_DISPLAY_GRID } from '../model/MusicModels';
+import { MusicRoam, isSongVideo, isMusicTrack, uniqueSongs } from '../service/MusicRoam';
+import { querySessions, PlaySession } from '../service/PlaySessionStore';
 import { LibraryStore } from '../service/LibraryStore';
 import { TrackItem } from '../components/TrackItem';
 import { TrackCard } from '../components/TrackCard';
 import { CoverImage } from '../components/CoverImage';
 import { SkeletonTrackItem } from '../components/SkeletonTrackItem';
 import { MusicPlayer } from '../player/MusicPlayer';
-import { toHttpsUrl, stripHtmlTags, toThumbUrl, formatDurationText } from '../utils/TextUtil';
+import { toHttpsUrl, stripHtmlTags, toThumbUrl, formatDurationText, compactPlaybackTitle } from '../utils/TextUtil';
 import { openCollectionOrPlay } from '../utils/CollectionNavigator';
 import { ComponentContent, CustomContentDialog } from '@kit.ArkUI';
 import { NavStackHolder } from '../service/NavStackHolder';
-import { UpSpaceRouteParam } from '../service/NavRouteParams';
+import { chartPairs, mapMusicCenterList } from '../api/BiliChart';
+import { NeteasePlaylistRouteParam, UpSpaceRouteParam } from '../service/NavRouteParams';
 import { NeteasePlaylistRow, NeteasePlaylistCard } from '../components/NeteasePlaylistItem';
 import {
   NeteasePlaylistSummary,
@@ -67,7 +63,13 @@ import {
   fetchNeteaseHotPlaylists,
   fetchNeteaseHotChart
 } from '../api/NeteaseApi';
-import { ExternalSong, matchSongForPlayback } from '../service/PlaylistImporter';
+import { Moment, MomentSong, momentAt, momentMix, momentTopics } from '../service/MusicMoment';
+import { WeatherNow, springGap, currentWeather, locationAllowed,
+  requestApproximate } from '../service/MomentContext';
+import { cachedListenPath } from '../service/ListenCacheStore';
+import { AppPreferences } from '../preferences/AppPreferences';
+import { STORE_APP_FOREGROUND, STORE_ACTIVE_TAB, STORE_SUB_PAGE_ACTIVE, STORE_PLAYER_OPEN, STORE_QUEUE, STORE_SHUFFLE } from '../common/Constants';
+import { ExternalSong, matchSongForPlayback, mapSearchResultToTrack } from '../service/PlaylistImporter';
 import { NeteasePlayChain } from '../service/NeteasePlayChain';
 import { ensureLazyPageLoaded } from '../service/LazyPageRegistry';
 import {
@@ -76,10 +78,13 @@ import {
   WIFI_ONLY_BLOCKED
 } from '../service/DownloadManager';
 import { UpSpaceCacheEntry, getUpSpaceCache } from '../service/UpSpaceCacheStore';
-import { currentNetworkLabel, hasNetwork } from '../utils/NetworkUtil';
+import { currentNetworkLabel, hasNetwork, isUnmeteredNetwork } from '../utils/NetworkUtil';
 import {
   CONTENT_END_OFFSET,
   DEFAULT_PLAYLIST_NAME,
+  STORE_CARD_OPEN_PLAYER_SEQ,
+  STORE_CURRENT_TRACK,
+  STORE_IS_PLAYING,
   STORE_SAFE_BOTTOM,
   STORE_SAFE_TOP,
   STORE_NET_RETRY_REV,
@@ -116,7 +121,7 @@ import {
 import { ArrayDataSource } from '../utils/ArrayDataSource';
 import { NAV_TITLE_BAR_HEIGHT, NAV_H_PADDING } from '../utils/NavTitleStyle';
 import { TabScrollerHolder } from '../service/TabScrollerHolder';
-import { HomeCategoryChips } from '../components/HomeCategoryChips';
+import { HOME_CATEGORY_CHIPS, HomeCategoryChips } from '../components/HomeCategoryChips';
 import { HomeQuickCards } from '../components/HomeQuickCards';
 import { HomeCardStore } from '../service/HomeCardStore';
 import {
@@ -152,7 +157,7 @@ function mapPopular(v: PopularVideo): Track {
     aid: String(v.aid),
     title: stripHtmlTags(v.title),
     artist: v.owner?.name ?? '',
-    // owner 在 API 层就已解析出 mid（getRecommendedFeed 里 owner 为 null 的条目已被剔除）
+    // 资料不全时仍可通过 BV 号查询 UP 主。
     upMid: v.owner && v.owner.mid ? String(v.owner.mid) : '',
     coverUrl: toHttpsUrl(v.pic),
     duration: v.duration,
@@ -160,79 +165,10 @@ function mapPopular(v: PopularVideo): Track {
     // 首页筛选元数据：分区名 / 推荐理由 / 点赞数（feed 通道 like 缺省为 0 = 未知）
     category: v.tname ?? '',
     rcmdReason: v.rcmdReason ?? '',
-    likeCount: v.stat ? v.stat.like : 0
+    playCount: v.stat?.view ?? 0,
+    favoriteCount: v.stat?.favorite,
+    likeCount: v.stat?.like ?? 0
   });
-}
-
-/**
- * 音乐中心：线上是下划线字段（music_title / music_id / related_archive），驼峰仅作兜底。
- *
- * ⚠️ **不要把 cid 传下去**：音乐中心的 `related_archive.cid` 是**音频 cid**，
- * 不属于该 bvid 的视频分 P（实测：BV1kQhz6fEMZ 的 pages[0].cid=42091416602，
- * 但 related_archive.cid=117309800781135 → playurl 返回 -404「啥都木有」）。
- * 传这个 cid 会让音乐中心所有条目解析不出音源 —— 用户看到的就是
- * 「点了歌，封面歌名都换了，放出来的还是上一首」。播放侧会用 view 返回的真实 cid。
- */
-function mapMusicCenter(x: MusicCenterItem): Track {
-  const related: MusicCenterRelatedArchive | undefined = x.related_archive ?? x.relatedArchive;
-  const playable: string = related?.bvid || x.bvid;
-  let title: string = (x.music_title ?? x.musicTitle ?? '').trim();
-  if (title.length === 0) {
-    title = related?.title ?? x.album ?? '';
-  }
-  const coverUrl: string = pickMusicCenterCover(x, related);
-  return buildTrack({
-    id: (x.music_id ?? x.musicId ?? '') || playable,
-    bvid: playable,
-    aid: x.aid,
-    title: title,
-    artist: x.author,
-    // 音乐中心结构里**没有 mid**（只有 author 字符串）→ 这里留空，
-    // 「进 UP 主主页」会退回用 bvid 走 getVideoDetail 换 owner.mid（带 viewCache）。
-    upMid: '',
-    coverUrl: coverUrl,
-    // 音乐中心**自带时长**（在 `related_archive.duration`，单位秒，实测 140）。
-    // 缺了它列表条目 duration=0，连带歌词匹配的「时长加分」也拿不到
-    // （见 PlayerPage 的信息键注释）。
-    duration: related?.duration ?? 0
-  });
-}
-
-/**
- * 音乐中心的封面取值链：**专辑图优先，视频截图兜底**。
- *
- * 实测同一个条目会带**两张完全不同的图**（这不是异常，是接口设计）：
- *   · `cover`            → 专辑封面 `…/bfs/station_src/music_metadata/xxx.jpg`（约 33KB）
- *   · `related_archive.cover` → 承载视频的截图 `…/bfs/archive/xxx.jpg`（约 574KB）
- * 播放侧的合并规则是「列表侧优先」，所以这里选哪张，播放页就会显示哪张。
- * 一旦这里和播放侧不一致，用户看到的就是「播放页的图和列表里不是同一张」。
- * 因此两处必须走同一条链：专辑图 → 视频图。
- */
-function pickMusicCenterCover(x: MusicCenterItem, related: MusicCenterRelatedArchive | undefined): string {
-  const album: string = x.cover ?? '';
-  if (album.length > 0) {
-    return toHttpsUrl(album);
-  }
-  const video: string = related ? (related.cover ?? '') : '';
-  return toHttpsUrl(video);
-}
-
-/**
- * 音乐中心列表映射 + 可播性过滤。
- * 没有 bvid 的条目（纯音频卡片）在播放侧必然解析失败，放进来就是一行
- * 「点了没反应 / 信息换了歌没换」的坏条目，这里直接拦掉并记账。
- */
-function mapMusicCenterList(list: MusicCenterItem[]): Track[] {
-  const out: Track[] = [];
-  for (let i = 0; i < list.length; i++) {
-    const t: Track = mapMusicCenter(list[i]);
-    if (t.bvid.length > 0 && t.bvid.indexOf('BV') === 0) {
-      out.push(t);
-    } else {
-      console.error(`music center item without playable bvid: ${t.id} / ${t.title}`);
-    }
-  }
-  return out;
 }
 
 /**
@@ -283,13 +219,14 @@ function PullRefreshPlaceholder(): void {
 const CENTER_PAGE_SIZE: number = 20;
 /** 网易云热门歌单每页条数（api/playlist/list 的 limit，offset 游标分页） */
 const NETEASE_PAGE_SIZE: number = 30;
+const PLAYLIST_CATEGORIES: string[] = Object.keys(chartPairs);
 /**
  * 下拉刷新「换一批」的随机页池大小：榜单前 N 页内随机跳（不含第 0 页）。
  * 服务端 order=hot 是按天级更新的固定榜，同参数永远同一页 —— 想让下拉
  * 刷新有感知就换页取数；池子取前 10 页是热度与新鲜度的折中（越靠后越冷）。
  */
 const NETEASE_REFRESH_RANDOM_PAGES: number = 10;
-/** 推荐流每页条数：实测 ps=20 时约 17 条有效（其余是登录引导/广告卡片） */
+/** 音乐中心推荐每页条数 */
 const RECOMMEND_FEED_PS: number = 20;
 /** 过滤后首屏目标条数：筛选开启且不足时自动补拉推荐流翻页 */
 const RECOMMEND_TOPUP_TARGET: number = 15;
@@ -309,21 +246,7 @@ const HOME_LIST_START_EXTRA_VP: number = 8;
  * 让 Index 标题栏淡入右上搜索按钮。
  */
 const HOME_ENTRY_FLIP_VP: number = 56;
-/**
- * chip 条触及栏底判定阈值（vp）：列表偏移 ≥ 此值时分类 chip 条（推荐 /
- * 排行榜 / 音乐中心）顶缘刚上移到导航栏底，翻转 STORE_HOME_CHIPS_ACTIVE
- * 让 Index 标题栏在问候语右侧淡入三个分类 tab 图标（标题与问候语常驻，
- * 与 HOME_ENTRY_FLIP_VP 同一套滚动翻转镜像）。
- * 距顶距离 = 起始让位 8 + 搜索行 56 + 快捷卡行 184（卡行高度计入本阈值，
- * 卡行隐藏时经 tabsFlipVp 动态收缩，见 QUICK_CARD_ROW_VP）。
- */
-const HOME_TABS_FLIP_VP: number = 248;
-/**
- * 快捷卡行高（vp）：与 HomeQuickCards 的 QUICK_CARD_HEIGHT_VP 同值
- * （跨组件不导出、两处注释互指；卡高调整时需同步改）。
- * 卡行隐藏（showHomeCards = false）时 chips 触栏阈值按它收缩。
- */
-const QUICK_CARD_ROW_VP: number = 184;
+const ROAM_CARD_HEIGHT_VP: number = 140;
 
 /**
  * 骨架屏占位行：首屏整页用 8 行（贴合首屏可见条数），上拉加载更多用 3 行。
@@ -336,7 +259,7 @@ let homePageInstanceSeq: number = 0;
 
 @Component
 export struct HomePage {
-  /** 内容 tab（'recommend'/'ranking'/'center'/'netease'）：HomeCategoryChips 写、本页读；非法值兜底为 recommend（见 normalizeTab） */
+  /** 首页分类：HomeCategoryChips 写、本页读；非法值兜底为 recommend（见 normalizeTab） */
   @StorageLink(STORE_SEARCH_TAB) @Watch('onTabChanged') tab: string = 'recommend';
   /** 主题色深色运行时值：歌单选择弹层的「新建歌单并加入」跟随切色刷新 */
   @StorageProp(STORE_THEME_DEEP) themeDeep: string = '#C2185B';
@@ -345,7 +268,7 @@ export struct HomePage {
   /** 主 CTA 实底上的深字色（播放全部 themePrimary 底 + themeOn 字，设计方案 §2 规则 2） */
   @StorageProp(STORE_THEME_ON) themeOn: string = '#3D0018';
   /**
-   * 首页快捷卡显隐（设置 → 外观「首页快捷卡」，AppSettings.showHomeCards 的
+   * 首页播放卡显隐（设置 → 外观「首页播放卡」，AppSettings.showHomeCards 的
    * 运行时镜像）：false 时头部条目 2（快捷卡行）不渲染，chips 触栏翻转阈值
    * 经 tabsFlipVp 同步收缩；@Watch 在阈值变化后重同步 STORE_HOME_CHIPS_ACTIVE
    *（设置页切换时本页在后台，scroller 单例仍可读，按最近偏移立即校准）。
@@ -382,13 +305,18 @@ export struct HomePage {
   /** 音乐中心待完成的数据源数量（综合榜 + 新歌榜并行，互不影响） */
   @State centerPending: number = 0;
   /**
-   * 快捷卡行数据（见 HomeQuickCards）：
+   * 首页本地分类数据：
    * 最近播放全量（点播放按钮 = playAll 整表）+ 已加入首页的歌单卡（加入顺序）。
    * 刷新走 STORE_LIBRARY_REV（Tabs 常驻铁律）：播放新歌 / 歌单增删 / ⋯ 菜单
    * 「加入首页 / 移出首页」都会 bump 它。
    */
   @StorageLink(STORE_LIBRARY_REV) @Watch('onLibraryRevChanged') libraryRev: number = 0;
-  @State recentTracks: Track[] = [];
+  @State @Watch('onListSourceChanged') recentTracks: Track[] = [];
+  private recentSource: ArrayDataSource<Track> = new ArrayDataSource<Track>([]);
+  private recentRows: RowDataSource<Track> = new RowDataSource<Track>(this.recentSource, 2);
+  @State roamMode: string = '默认';
+  @StorageLink(STORE_CURRENT_TRACK) currentTrack: Track | null = null;
+  @StorageLink(STORE_IS_PLAYING) isPlaying: boolean = false;
   @State cardPlaylists: Playlist[] = [];
   /**
    * 快捷卡 UP 订阅投稿数缓存（upMid → archiveCount，0 = 未知）：
@@ -489,6 +417,8 @@ export struct HomePage {
       return;
     }
     this.activeCols = active;
+    this.recentRows.setColumns(active);
+    this.recentRows.sync();
     this.recommendRows.setColumns(active);
     this.recommendRows.sync();
     this.centerRows.setColumns(active);
@@ -510,6 +440,30 @@ export struct HomePage {
   // ===== 网易云热门歌单（netease tab）=====
   /** 首屏加载中（首次切 tab / 下拉刷新 / 空态重试） */
   @State loadingNetease: boolean = false;
+  @State playlistCategory: string = '全部';
+  private playlistRequest: number = 0;
+  @State roaming: boolean = false;
+  private roamRequest: number = 0;
+  @StorageProp(STORE_APP_FOREGROUND) @Watch('updateMoment') foreground: boolean = true;
+  @StorageProp(STORE_ACTIVE_TAB) @Watch('updateMoment') activeTab: number = 0;
+  @State momentTab: boolean = false;
+  @State scene: Moment = momentAt(new Date(), 99);
+  @StorageProp(STORE_SUB_PAGE_ACTIVE) @Watch('updateMoment') subPageActive: boolean = false;
+  @StorageProp(STORE_QUEUE) playingQueue: Track[] = [];
+  @State weatherPending: boolean = false;
+  @State conditions: WeatherNow | undefined = undefined;
+  @State startingRecommendation: boolean = false;
+  @StorageProp(STORE_PLAYER_OPEN) @Watch('updateMoment') playerOpen: boolean = false;
+  @StorageProp(STORE_SHUFFLE) shuffled: boolean = false;
+  @State cardTime: number = Date.now();
+  private clockTimer: number = -1;
+  private cardVisible: boolean = false;
+  @State playedScene: string = '';
+  private lastMomentIds: string[] = [];
+  private weatherRequest: number = 0;
+  private retryWeatherAt: number = 0;
+  private momentTimer: number = -1;
+  private mounted: boolean = false;
   /** 热门歌单还有没有下一页（接口 more 字段 + 整页去重后无新增即到底） */
   @State neteaseHasMore: boolean = true;
   /** 分页游标（0 起，下一页 += 本页原始条数） */
@@ -538,8 +492,8 @@ export struct HomePage {
   private refreshPlaceholder: ComponentContent<Object> | null = null;
 
   private player: MusicPlayer = MusicPlayer.getInstance();
-  /** 推荐流游标：每加载一页 +1（feed/rcmd 靠 fresh_idx 换内容） */
-  private recommendFreshIdx: number = 1;
+  /** 音乐中心推荐页码，从第 2 页开始 */
+  private recommendFreshIdx: number = 2;
   private centerPage: number = 1;
   /** 音乐中心首屏缓冲：新歌榜与热歌榜各自落定后再按固定顺序合成（见 settleCenter） */
   private centerNewTracks: Track[] = [];
@@ -560,11 +514,15 @@ export struct HomePage {
   /** 热歌榜「播放全部」首曲匹配进行中（CTA 图标位转 LoadingProgress，防连点） */
   @State hotChartPlayAllPending: boolean = false;
   /**
-   * 推荐位首屏双源暂存（热门 / 推荐流）：与 centerNewTracks/centerHotTracks 同款
+   * 推荐位首屏双源暂存（音乐区 / 音乐中心）：与 centerNewTracks/centerHotTracks 同款
    * staging 模式 —— 各自落定后由 settleRecommend 按固定顺序合成整表替换，
    * 支撑「启动缓存在场时静默校验、成功才替换」的语义（见 initHomeFeed）。
    */
   private recommendHotTracks: Track[] = [];
+  private recommendRelated: Track[] = [];
+  private previousRecommendations: string[] = [];
+  private profile: MusicRoam = new MusicRoam([], [], []);
+  private recommendRequest: number = 0;
   private recommendFeedTracks: Track[] = [];
   /**
    * 推荐位未过滤全量（raw）。数据责任：去重 / hasMore / 缓存落盘全基于它；
@@ -606,12 +564,7 @@ export struct HomePage {
    */
   private entryActive: boolean = true;
 
-  /**
-   * chip 条在场状态镜像（vp 偏移 < HOME_TABS_FLIP_VP，chip 条尚未触及导航栏）：
-    * 只在翻转时写 STORE_HOME_CHIPS_ACTIVE，Index 标题栏读它在问候语右侧
-    * 淡入/淡出三个分类 tab 图标（标题与问候语常驻）。不标 @State —— 翻转
-    * 本身不驱动本页任何 UI，写 AppStorage 即可。
-   */
+  /** 分类行滚出时通知 Index 显示分类菜单，仅在跨越 tabsFlipVp() 时更新。 */
   private chipsActive: boolean = true;
 
   @State playlistOptions: Playlist[] = [];
@@ -643,7 +596,10 @@ export struct HomePage {
    * 初始赋值不触发 @Watch，会话恢复场景由 syncAllListSources（aboutToAppear）兜底。
    */
   private onListSourceChanged(propName: string): void {
-    if (propName === 'recommend') {
+    if (propName === 'recentTracks') {
+      this.recentSource.reload(this.recentTracks);
+      this.recentRows.sync();
+    } else if (propName === 'recommend') {
       this.recommendSource.reload(this.recommend);
       this.recommendRows.sync();
     } else if (propName === 'hotSongs') {
@@ -659,6 +615,8 @@ export struct HomePage {
 
   /** 初值同步（@Watch 不触发初始赋值）：挂载时补一次 */
   private syncAllListSources(): void {
+    this.recentSource.reload(this.recentTracks);
+    this.recentRows.sync();
     this.recommendSource.reload(this.recommend);
     this.recommendRows.sync();
     this.hotSongSource.reload(this.hotSongs);
@@ -674,13 +632,23 @@ export struct HomePage {
    * 'recommend'。
    */
   private normalizeTab(): void {
-    if (this.tab !== 'recommend' && this.tab !== 'ranking' && this.tab !== 'center' && this.tab !== 'netease') {
+    if (!HOME_CATEGORY_CHIPS.some(item => item.key === this.tab)) {
       this.tab = 'recommend';
     }
   }
 
   /** tab 切换（chip 点击写 STORE_SEARCH_TAB → @Watch）：热歌榜 / 热门歌单懒加载触发点 */
   private onTabChanged(): void {
+    if (this.startingRecommendation) {
+      this.cancelChoice();
+    }
+    // 在收起的标题栏切换分类时，回到分类行，避免沿用上一列表的深滚动位置。
+    if ((TabScrollerHolder.home.currentOffset()?.yOffset ?? 0) >= this.tabsFlipVp()) {
+      TabScrollerHolder.home.scrollTo({ xOffset: 0, yOffset: this.tabsFlipVp() - 1, animation: false });
+    }
+    if (this.tab === 'recent') {
+      this.recentTracks = LibraryStore.getRecentTracks();
+    }
     this.maybeLoadHotChart();
     this.maybeLoadNetease();
   }
@@ -851,6 +819,9 @@ export struct HomePage {
   }
 
   aboutToAppear(): void {
+    this.mounted = true;
+    this.momentTab = AppPreferences.getBoolean('homeMoment');
+    this.updateMoment();
     // 列表数据源初值同步（见 syncAllListSources 注释）
     this.syncAllListSources();
     // 列数初算（@StorageProp 初值同步不触发 @Watch）：窗口宽已在 AppStorage 时
@@ -1003,21 +974,12 @@ export struct HomePage {
     }
   }
 
-  /**
-   * chips 触栏翻转阈值（vp）：HOME_TABS_FLIP_VP 常量值在快捷卡行隐藏
-   *（showHomeCards = false）时扣除卡行高 QUICK_CARD_ROW_VP —— 阈值必须
-   * 与头部实际布局一致，否则标题栏三 tab 图标会提前 / 滞后 184vp 淡入。
-   */
   private tabsFlipVp(): number {
-    return this.showHomeCards ? HOME_TABS_FLIP_VP : HOME_TABS_FLIP_VP - QUICK_CARD_ROW_VP;
+    return HOME_LIST_START_EXTRA_VP + HOME_ENTRY_FLIP_VP + (this.showHomeCards ? ROAM_CARD_HEIGHT_VP : 0);
   }
 
-  /**
-   * 快捷卡显隐翻转（@Watch）：阈值随卡行增删变化后按当前滚动位置重同步
-   * STORE_HOME_CHIPS_ACTIVE —— 列表停在中间偏移时（8+56 < y < 248 区间）
-   * 不重同步会出现图标状态与真实位置错位。syncEntryActive 不受卡行影响。
-   */
   private onHomeCardsVisibilityChanged(): void {
+    this.updateMoment();
     this.syncChipsActive();
   }
 
@@ -1045,6 +1007,12 @@ export struct HomePage {
   }
 
   aboutToDisappear(): void {
+    this.mounted = false;
+    clearTimeout(this.clockTimer);
+    clearTimeout(this.momentTimer);
+    this.weatherRequest++;
+    this.roamRequest++;
+    this.roaming = false;
     console.info(`[Home] disappear id=${this.pageId}`);
     if (this.pullFadeTimer !== -1) {
       clearTimeout(this.pullFadeTimer);
@@ -1086,7 +1054,7 @@ export struct HomePage {
   private async initHomeFeed(): Promise<void> {
     const offline: boolean = !hasNetwork();
     const cachePair: [HomeFeedCacheEntry | null, HomeFeedCacheEntry | null] = await Promise.all([
-      getHomeFeedCache('recommend'),
+      getHomeFeedCache('songs'),
       getHomeFeedCache('center')
     ]);
     const rec: HomeFeedCacheEntry | null = cachePair[0];
@@ -1096,12 +1064,12 @@ export struct HomePage {
     if (rec !== null) {
       // 恢复先归 raw 再按当前规则过滤：规则收紧时缓存条目正确滤除，
       // 放宽时原被滤条目即时回来（旧缓存本就未过滤，直接当 raw 用）
-      this.recommendRaw = rec.tracks;
+      this.recommendRaw = rec.tracks.filter(isMusicTrack);
       this.refilterRecommend();
       this.cacheAppliedAny = true;
     }
     if (ctr !== null) {
-      this.center = ctr.tracks;
+      this.center = ctr.tracks.filter(isMusicTrack);
       this.cacheAppliedAny = true;
     }
     this.homeFeedInitDone = true;
@@ -1119,10 +1087,312 @@ export struct HomePage {
     this.loadHomeData(this.cacheAppliedAny);
   }
 
+  private async listeningProfile(online: boolean): Promise<MusicRoam> {
+    const now: number = Date.now();
+    let sessions: PlaySession[] = [];
+    try {
+      sessions = await querySessions(now - 30 * 86400000, now);
+    } catch (e) {
+      console.warn('Listening history unavailable');
+    }
+    const filters: CompiledFeedFilter = this.ensureFilterCompiled();
+    const favorites: Track[] = applyFeedFilter(LibraryStore.getFavoriteTracks(), filters);
+    const recent: Track[] = applyFeedFilter(LibraryStore.getRecentTracks(), filters);
+    return new MusicRoam(
+      online ? favorites : favorites.filter((t: Track): boolean => this.localSong(t)),
+      online ? recent : recent.filter((t: Track): boolean => this.localSong(t)), sessions);
+  }
+
+  private cancelChoice(): void {
+    this.roamRequest++;
+    this.roaming = false;
+    this.startingRecommendation = false;
+  }
+
+  private selectCard(moment: boolean): void {
+    if (this.momentTab === moment) {
+      return;
+    }
+    this.cancelChoice();
+    this.momentTab = moment;
+    if (moment && !AppPreferences.getBoolean('momentAsked')) {
+      AppPreferences.setBoolean('momentAsked', true).catch((): void => {});
+      this.requestWeather();
+    }
+    AppPreferences.setBoolean('homeMoment', moment).catch((): void => {});
+    this.updateMoment();
+  }
+
+  private homeActive(): boolean {
+    return this.foreground && this.activeTab === 0 && this.mounted && !this.subPageActive && !this.playerOpen;
+  }
+
+  // 只刷新文字，天气仍按实况过期时间单独更新。
+  private updateCardClock(): void {
+    clearTimeout(this.clockTimer);
+    if (this.cardVisible && this.homeActive() && this.showHomeCards) {
+      this.cardTime = Date.now();
+      this.clockTimer = setTimeout((): void => this.updateCardClock(), 15000 - this.cardTime % 15000);
+    }
+  }
+
+  private updateMoment(): void {
+    this.updateCardClock();
+    clearTimeout(this.momentTimer);
+    if (!this.homeActive() || !this.showHomeCards) {
+      this.weatherRequest++;
+      this.weatherPending = false;
+      this.cancelChoice();
+      return;
+    }
+    const now: Date = new Date();
+    const context = this.getUIContext().getHostContext();
+    const allowed: boolean = !!context && this.showHomeCards && locationAllowed(context);
+    if (!allowed || (this.conditions && this.conditions.expires <= now.getTime())) {
+      this.conditions = undefined;
+    }
+    const next: Moment = momentAt(now, springGap(now), this.conditions?.topic ?? '');
+    if (next.key !== this.scene.key) {
+      // 天气返回时不打断已经确认的选歌。
+      if (this.roaming) {
+        this.momentTimer = setTimeout((): void => this.updateMoment(), 3000);
+        return;
+      }
+      this.scene = next;
+    }
+    if (allowed && !this.conditions && !this.weatherPending &&
+      this.retryWeatherAt <= now.getTime()) {
+      this.refreshWeather();
+    }
+    const minute: number = 60000 - now.getTime() % 60000;
+    this.momentTimer = setTimeout((): void => this.updateMoment(), this.conditions ?
+      Math.max(50, Math.min(minute, this.conditions.expires - now.getTime())) : minute);
+  }
+
+  private async refreshWeather(): Promise<void> {
+    const context = this.getUIContext().getHostContext();
+    if (!context || !this.homeActive()) {
+      return;
+    }
+    const token: number = ++this.weatherRequest;
+    const valid = (): boolean => token === this.weatherRequest && this.homeActive() && this.showHomeCards;
+    this.weatherPending = true;
+    let timer: number = -1;
+    try {
+      const weather: WeatherNow = await Promise.race<WeatherNow>([
+        currentWeather(context, valid),
+        new Promise<WeatherNow>((_resolve, reject): void => {
+          timer = setTimeout((): void => reject(new Error('天气查询超时')), 16000);
+        })
+      ]);
+      if (valid() && locationAllowed(context)) {
+        this.conditions = weather;
+      }
+    } catch (err) {
+      if (valid()) {
+        this.retryWeatherAt = Date.now() + 5 * 60000;
+      }
+    } finally {
+      clearTimeout(timer);
+      if (valid()) {
+        this.weatherRequest++;
+        this.weatherPending = false;
+        this.updateMoment();
+      }
+    }
+  }
+
+  private async requestWeather(): Promise<void> {
+    const context = this.getUIContext().getHostContext();
+    if (context && await requestApproximate(context) && this.mounted) {
+      this.retryWeatherAt = 0;
+      this.updateMoment();
+    }
+  }
+
+  private onlineMusic(): boolean {
+    return hasNetwork() && (!AppPreferences.getSettings().wifiOnlyPlay || isUnmeteredNetwork());
+  }
+
+  private localSong(t: Track): boolean {
+    return !!(t.localFilePath || DownloadManager.getInstance().completedLocalPath(t.id) || cachedListenPath(t.id));
+  }
+
+  private async themeSongs(words: string[]): Promise<Track[]> {
+    // 只发送音乐关键词，不拼接城市、坐标、日程或播放历史。
+    const word: string = words[Math.floor(Math.random() * words.length)];
+    try {
+      const query: string = ['钢琴', '纯音乐', '轻音乐', '指弹'].includes(word) ? word + ' 演奏' : word + ' MV';
+      const response: BilibiliApi.SearchResponse = await BilibiliApi.searchVideo(query, 1, 20, true);
+      return (response.result ?? []).map(mapSearchResultToTrack).filter(isMusicTrack);
+    } catch (err) {
+      return [];
+    }
+  }
+
+  private async makeSuggestions(online: boolean, valid: () => boolean): Promise<MomentSong[]> {
+    const scene: Moment = this.scene;
+    const profile: MusicRoam = await this.listeningProfile(online);
+    if (!valid()) {
+      return [];
+    }
+    let pool: Track[] = this.recommend.concat(this.center);
+    if (online) {
+      // 各来源独立收集，慢请求不阻塞本机候选。只在主动选歌时联网。
+      const found: Track[] = [];
+      let timer: number = -1;
+      const topics: string[][] = momentTopics(scene);
+      // 时段占多个位置，拆成两个不同的主题，避免搜索结果都是同一首歌的不同投稿。
+      if (topics.length < 4) {
+        const half: number = Math.ceil(scene.terms.length / 2);
+        topics[0] = scene.terms.slice(0, half);
+        topics.push(scene.terms.slice(half));
+      }
+      const queries: Promise<void>[] = topics.map((terms: string[]): Promise<void> =>
+        this.themeSongs(terms).then((songs: Track[]): void => { found.push(...songs); }));
+      await Promise.race([Promise.all(queries), new Promise<void>((resolve): void => {
+        timer = setTimeout((): void => resolve(), 2800);
+      })]);
+      clearTimeout(timer);
+      pool = pool.concat(found);
+    } else {
+      for (const playlist of LibraryStore.getPlaylists()) {
+        pool = pool.concat(playlist.tracks.filter((t: Track): boolean => this.localSong(t)));
+      }
+    }
+    if (!valid()) {
+      return [];
+    }
+    if (!this.onlineMusic()) {
+      pool = pool.filter((t: Track): boolean => this.localSong(t));
+    }
+    const filtered: Track[] = applyFeedFilter(pool, this.ensureFilterCompiled());
+    const mix: MomentSong[] = momentMix(scene, profile, filtered, this.currentTrack?.bvid ?? '', this.lastMomentIds);
+    return this.onlineMusic() ? mix : mix.filter((s: MomentSong): boolean => this.localSong(s.track));
+  }
+
+  private groupKey(): string {
+    return this.momentTab ? this.scene.key : '漫游/' + this.roamMode;
+  }
+
+  private groupTitle(): string {
+    return this.momentTab ? this.scene.name : '随机漫游 · ' + this.roamMode;
+  }
+
+  private currentGroup(): boolean {
+    return this.playedScene === this.groupKey() && this.lastMomentIds.length > 0 &&
+      this.playingQueue.length === this.lastMomentIds.length &&
+      this.playingQueue.every((t: Track): boolean => this.lastMomentIds.includes(t.bvid)) &&
+      this.lastMomentIds.includes(this.currentTrack?.bvid ?? '');
+  }
+
+  // 播控只作用于当前曲，选歌成功后才替换原队列。
+  private async chooseGroup(recommendation: boolean = false): Promise<void> {
+    if (this.roaming || !this.homeActive()) {
+      return;
+    }
+    if (!recommendation) {
+      this.updateMoment();
+    }
+    const request: number = ++this.roamRequest;
+    const command: number = this.player.commandRevision;
+    const valid = (): boolean => request === this.roamRequest && command === this.player.commandRevision &&
+      this.homeActive() && (!recommendation || this.tab === 'recommend');
+    this.roaming = true;
+    this.startingRecommendation = recommendation;
+    try {
+      const online: boolean = this.onlineMusic();
+      let tracks: Track[] = [];
+      if (recommendation) {
+        tracks = this.recommend.slice();
+      } else {
+        tracks = this.momentTab ?
+          (await this.makeSuggestions(online, valid)).map((song: MomentSong): Track => song.track) :
+          await this.roamSongs(online, valid);
+        if (!valid()) {
+          return;
+        }
+      }
+      if (!this.onlineMusic()) {
+        tracks = tracks.filter((t: Track): boolean => this.localSong(t));
+      }
+      if (!tracks.length) {
+        this.toast(online ? '暂无匹配歌曲，保留原队列' : '没有可用的本地歌曲，保留原队列', 1800);
+        return;
+      }
+      let ready: boolean = false;
+      for (let i = 0; i < Math.min(3, tracks.length); i++) {
+        if (!valid()) {
+          return;
+        }
+        let timer: number = -1;
+        ready = await Promise.race<boolean>([
+          this.player.canStartTrack(tracks[i], online),
+          new Promise<boolean>((resolve): void => {
+            timer = setTimeout((): void => resolve(false), 3500);
+          })
+        ]);
+        clearTimeout(timer);
+        if (ready) {
+          tracks.splice(0, i);
+          break;
+        }
+      }
+      if (!valid()) {
+        return;
+      }
+      if (!ready || (!this.onlineMusic() && !this.localSong(tracks[0]))) {
+        this.toast('音源暂不可用，保留原队列', 1800);
+        return;
+      }
+      if (!this.onlineMusic()) {
+        tracks = tracks.filter((t: Track): boolean => this.localSong(t));
+      }
+      NeteasePlayChain.getInstance().cancel();
+      this.playedScene = recommendation ? '' : this.groupKey();
+      this.lastMomentIds = recommendation ? [] : tracks.map((t: Track): string => t.bvid);
+      this.player.playAll(tracks);
+      this.toast((recommendation ? '推荐' : this.groupTitle()) + ' · ' + tracks.length + ' 首', 1500);
+    } catch (e) {
+      if (valid()) {
+        this.toast('暂时无法选歌，请稍后再试', 1800);
+      }
+    } finally {
+      if (request === this.roamRequest) {
+        this.startingRecommendation = false;
+        this.roaming = false;
+      }
+    }
+  }
+
+
+  private async roamSongs(online: boolean, valid: () => boolean): Promise<Track[]> {
+    const profile: MusicRoam = await this.listeningProfile(online);
+    if (!valid()) {
+      return [];
+    }
+    const filters: CompiledFeedFilter = this.ensureFilterCompiled();
+    const seed: string = profile.seed();
+    let related: Track[] = [];
+    if (online && (seed || !this.recommend.length && !this.center.length)) {
+      try {
+        const videos: PopularVideo[] = await BilibiliApi.getMusicVideos(seed);
+        related = videos.filter(isSongVideo).map(mapPopular);
+      } catch (e) {
+        // 保留本地偏好和首页候选。
+      }
+    }
+    if (!valid()) {
+      return [];
+    }
+    const pool: Track[] = online ? this.recommend.concat(applyFeedFilter(this.center, filters)) : [];
+    return profile.mix(this.roamMode, applyFeedFilter(related, filters), pool, this.currentTrack?.bvid ?? '');
+  }
+
   private resetRecommend(): void {
     this.recommend = [];
     this.recommendRaw = [];
-    this.recommendFreshIdx = 1;
+    this.recommendFreshIdx = 2;
     this.recommendHasMore = true;
     // 先预置为 2（热门 + 推荐），避免首帧渲染时因计数为 0 闪一下"暂无数据"
     this.recommendPending = 2;
@@ -1130,10 +1400,12 @@ export struct HomePage {
     this.recommendFeedTracks = [];
   }
 
-  private loadHomeRecommend(revalidate: boolean = false): void {
+  private async loadHomeRecommend(revalidate: boolean = false): Promise<void> {
+    const request: number = ++this.recommendRequest;
+    this.previousRecommendations = this.recommend.slice(0, 8).map((t: Track): string => t.bvid);
+    this.recommendRelated = [];
     if (revalidate) {
-      // 静默校验：不清缓存内容（用户继续看得到），只重置分页状态与双源暂存
-      this.recommendFreshIdx = 1;
+      this.recommendFreshIdx = 2;
       this.recommendHasMore = true;
       this.recommendPending = 2;
       this.recommendHotTracks = [];
@@ -1141,57 +1413,69 @@ export struct HomePage {
     } else {
       this.resetRecommend();
     }
-    this.loadPopular();
-    this.loadRecommended();
+    await Promise.all([this.loadPopular(request), this.loadRecommended(request)]);
   }
 
-  private async loadPopular(): Promise<void> {
+  private async loadPopular(request: number): Promise<void> {
     try {
-      const pop: PopularVideo[] = await BilibiliApi.getPopularVideos(10, 1);
-      this.recommendHotTracks = pop.map(mapPopular);
+      const profile: MusicRoam = await this.listeningProfile(true);
+      if (request !== this.recommendRequest) {
+        return;
+      }
+      this.profile = profile;
+      const seed: string = profile.seed();
+      // 只把一首歌的 BV 号交给 B 站查相关投稿，收听记录和偏好权重留在手机上。
+      const related: Promise<PopularVideo[]> = seed ? BilibiliApi.getMusicVideos(seed)
+        .catch((): PopularVideo[] => []) : Promise.resolve<PopularVideo[]>([]);
+      const popular: Promise<PopularVideo[]> = BilibiliApi.getMusicVideos().catch((): PopularVideo[] => []);
+      const lists: PopularVideo[][] = await Promise.all([popular, related]);
+      if (request !== this.recommendRequest) {
+        return;
+      }
+      this.recommendHotTracks = lists[0].filter(isSongVideo).map(mapPopular);
+      this.recommendRelated = lists[1].filter(isSongVideo).map(mapPopular);
+      if (!lists[0].length && !lists[1].length) {
+        this.noteStartupLoadFail();
+      }
     } catch (e) {
-      console.error(`loadPopular failed: ${JSON.stringify(e)}`);
+      console.error('Home music recommendations unavailable');
       this.noteStartupLoadFail();
     } finally {
-      this.recommendPending = this.recommendPending - 1;
-      this.settleRecommend();
-      this.noteStartupSettled();
+      this.settleRecommend(request);
     }
   }
 
-  private async loadRecommended(): Promise<void> {
+  private async loadRecommended(request: number): Promise<void> {
     try {
-      const rec: PopularVideo[] = await BilibiliApi.getRecommendedVideos(10);
-      this.recommendFeedTracks = rec.map(mapPopular);
+      // 音乐中心页签首屏已使用第 1 页，推荐从第 2 页开始。
+      const rec: MusicCenterItem[] = await BilibiliApi.getMusicComprehensiveRank(RECOMMEND_FEED_PS, 2);
+      if (request === this.recommendRequest) {
+        this.recommendFeedTracks = mapMusicCenterList(rec);
+      }
     } catch (e) {
-      // 该接口在缺少 buvid Cookie 时会返回 HTTP 412；此处失败不影响同行热门数据
-      console.error(`loadRecommended failed: ${JSON.stringify(e)}`);
+      console.error('Music center recommendations unavailable');
       this.noteStartupLoadFail();
     } finally {
-      this.recommendPending = this.recommendPending - 1;
-      this.settleRecommend();
-      this.noteStartupSettled();
+      this.settleRecommend(request);
     }
   }
 
-  /**
-   * 推荐位双源落定（settleCenter 同款）：pending 归零后按固定顺序合成整表替换。
-   * 双源皆空 = 全部失败：保留现有内容（启动缓存 / 上一轮数据），不清不写 ——
-   * 这是「网络不佳时缓存兜底」的关键守卫，防止联网失败把已恢复的缓存清掉。
-   */
-  private settleRecommend(): void {
+  private settleRecommend(request: number): void {
+    if (request !== this.recommendRequest) {
+      return;
+    }
+    this.noteStartupSettled();
+    this.recommendPending--;
     if (this.recommendPending > 0) {
       return;
     }
-    if (this.recommendHotTracks.length === 0 && this.recommendFeedTracks.length === 0) {
+    const pool: Track[] = this.recommendFeedTracks.concat(this.recommendHotTracks);
+    if (pool.length === 0 && this.recommendRelated.length === 0) {
       return;
     }
-    this.recommendRaw = mergeTracks(this.recommendHotTracks, this.recommendFeedTracks);
-    // 缓存落盘存 raw 全量（未过滤）：下次启动先归 raw 再按当前规则过滤，
-    // 放宽规则时缓存里的条目能被重新救回，旧缓存本就未过滤、无需迁移。
-    this.persistHomeFeedCache('recommend', this.recommendRaw);
+    this.recommendRaw = this.profile.recommend(pool, this.recommendRelated, this.previousRecommendations);
+    this.persistHomeFeedCache('songs', this.recommendRaw);
     this.refilterRecommend();
-    // 筛选开启且过滤后条目不足：静默自动补页（fire-and-forget）
     this.topUpRecommendIfNeeded();
   }
 
@@ -1210,6 +1494,7 @@ export struct HomePage {
 
   /** 筛选规则版本号变化（设置页保存 / 快捷屏蔽 / store 装载补发）：丢缓存重滤 */
   private onFeedFilterRevChanged(): void {
+    this.cancelChoice();
     this.feedFilterCompiled = null;
     this.refilterRecommend();
     // 规则收紧后列表可能骤减：筛选开启且不足时静默补页（规则全关时守卫自动短路）
@@ -1281,17 +1566,24 @@ export struct HomePage {
     }
     const song: NeteaseHotSong = this.hotSongs[index];
     const target: ExternalSong = {
+      rank: index + 1,
       title: song.title,
       artist: song.artist,
       durationSec: song.durationSec
     };
     this.matchingIndex = index;
+    const revision: number = this.player.commandRevision;
     try {
       const track = await matchSongForPlayback(target);
+      if (revision !== this.player.commandRevision) {
+        return;
+      }
       if (track === null) {
         this.toast('没找到可播放的 B 站音源，可去搜索页手动找', 2600);
       } else {
-        this.player.playNow(track);
+        NeteasePlayChain.getInstance().cancel();
+        this.player.addToQueue(track);
+        this.player.playTrack(track);
       }
     } catch (e) {
       const detail: string = e instanceof Error ? e.message : JSON.stringify(e);
@@ -1313,8 +1605,9 @@ export struct HomePage {
     if (this.hotChartPlayAllPending || this.loadingHotChart || this.hotChartAll.length === 0) {
       return;
     }
-    const songs: ExternalSong[] = this.hotChartAll.map((s: NeteaseHotSong): ExternalSong => {
+    const songs: ExternalSong[] = this.hotChartAll.map((s: NeteaseHotSong, index: number): ExternalSong => {
       return {
+        rank: index + 1,
         title: s.title,
         artist: s.artist,
         durationSec: s.durationSec
@@ -1404,6 +1697,12 @@ export struct HomePage {
   }
 
   private currentListLength(): number {
+    if (this.tab === 'recent') {
+      return this.recentTracks.length;
+    }
+    if (this.tab === 'pinned') {
+      return this.cardPlaylists.length;
+    }
     if (this.tab === 'recommend') {
       return this.recommend.length;
     }
@@ -1461,7 +1760,7 @@ export struct HomePage {
       this.loadHotChart();
     } else if (this.tab === 'netease') {
       this.loadNeteaseFirstPage();
-    } else {
+    } else if (this.tab === 'center') {
       this.loadCenter();
     }
   }
@@ -1474,6 +1773,10 @@ export struct HomePage {
    *     netLost 从未触发，恢复后必须有人补拉」的盲区。
    */
   private onNetRetry(): void {
+    if (this.homeActive() && this.retryWeatherAt > 0) {
+      this.retryWeatherAt = 0;
+      this.updateMoment();
+    }
     // initHomeFeed 未跑完时信号先到（如「注册瞬间的 available」）：缓存还在读，
     // 不抢跑 —— 否则会和 initHomeFeed 的联网分支双拉同一批请求。
     if (!this.homeFeedInitDone) {
@@ -1482,7 +1785,7 @@ export struct HomePage {
     if (this.homeLoading()) {
       return;
     }
-    if (this.currentListLength() === 0) {
+    if (this.currentListLength() === 0 && this.tab !== 'recent' && this.tab !== 'pinned') {
       this.reloadCurrentTab();
       return;
     }
@@ -1546,16 +1849,20 @@ export struct HomePage {
       this.refreshHotChart();
     } else if (this.tab === 'netease') {
       this.refreshNetease();
-    } else {
+    } else if (this.tab === 'center') {
       this.refreshCenter();
+    } else {
+      this.refreshQuickCards();
+      this.refreshing = false;
     }
   }
 
   private async refreshRecommend(): Promise<void> {
-    this.resetRecommend();
+    if (this.startingRecommendation) {
+      this.cancelChoice();
+    }
     try {
-      await this.loadPopular();
-      await this.loadRecommended();
+      await this.loadHomeRecommend(true);
     } finally {
       this.refreshing = false;
     }
@@ -1596,11 +1903,9 @@ export struct HomePage {
           this.pullSkelOffsetY = PULL_SKELETON_SETTLE_VP;
         });
       }
-      this.showPullSkeleton = this.currentListLength() > 0;
+      this.showPullSkeleton = this.tab !== 'recent' && this.tab !== 'pinned' && this.currentListLength() > 0;
     } else if (status === RefreshStatus.Refresh) {
-      if (this.tab === 'recommend' || this.tab === 'center' || this.tab === 'netease' || this.tab === 'ranking') {
-        this.showPullSkeleton = false;
-      }
+      this.showPullSkeleton = false;
     } else if (status === RefreshStatus.Done) {
       this.dismissPullSkeleton();
     } else if (status === RefreshStatus.Inactive) {
@@ -1658,31 +1963,23 @@ export struct HomePage {
       this.revealMoreHotSongs();
     } else if (this.tab === 'netease') {
       this.loadNeteaseMore();
-    } else {
+    } else if (this.tab === 'center') {
       this.loadMoreCenter();
     }
   }
 
   private async loadMoreRecommend(silent: boolean = false): Promise<void> {
+    const request: number = this.recommendRequest;
     this.loadingMore = true;
     try {
       const idx: number = this.recommendFreshIdx + 1;
-      const feed: PopularVideo[] = await BilibiliApi.getRecommendedFeed(idx, RECOMMEND_FEED_PS);
+      const feed: MusicCenterItem[] = await BilibiliApi.getMusicComprehensiveRank(RECOMMEND_FEED_PS, idx);
+      if (request !== this.recommendRequest) {
+        return;
+      }
       this.recommendFreshIdx = idx;
       const rawBefore: number = this.recommendRaw.length;
-      // 按 id 去重后增量 push 进 raw（去重 / hasMore 都基于 raw 而非展示数组，
-      // 否则整页被筛选滤光会被误判成「到底」）：推荐流翻页常回捞已出现过的视频。
-      const seen: Set<string> = new Set<string>();
-      for (let i = 0; i < this.recommendRaw.length; i++) {
-        seen.add(this.recommendRaw[i].id);
-      }
-      for (let i = 0; i < feed.length; i++) {
-        const t: Track = mapPopular(feed[i]);
-        if (!seen.has(t.id)) {
-          seen.add(t.id);
-          this.recommendRaw.push(t);
-        }
-      }
+      this.recommendRaw = uniqueSongs(this.recommendRaw.concat(this.profile.recommend(mapMusicCenterList(feed), [], [])));
       this.refilterRecommend();
       if (feed.length === 0) {
         this.recommendHasMore = false;
@@ -1706,7 +2003,7 @@ export struct HomePage {
 
   /**
    * 自动补页（仅首页筛选开启时触发）：推荐列表落定后过滤展示 < 目标条数时，
-   * 静默续拉推荐流翻页（fresh_idx 顺延，与手动上拉同一通道）直到达标 /
+   * 静默续拉推荐流翻页（按页码顺延，与手动上拉同一通道）直到达标 /
    * 无更多页 / 轮数上限。失败静默退出（用户可手动上拉重试）；
    * 筛选关闭时不做任何补页，行为与无此机制时完全一致。
    */
@@ -1740,7 +2037,7 @@ export struct HomePage {
         await this.loadMoreRecommend(true);
       }
       // 补页追加进了 raw：落盘让下次启动缓存更充足（fire-and-forget，同 settle 口径）
-      this.persistHomeFeedCache('recommend', this.recommendRaw);
+      this.persistHomeFeedCache('songs', this.recommendRaw);
     } finally {
       this.recommendTopUpActive = false;
     }
@@ -1781,14 +2078,70 @@ export struct HomePage {
   // ── 网易云热门歌单（netease tab）：第三方源，独立于启动三源轮 ──
 
   private async refreshNetease(): Promise<void> {
-    // 换一批：榜单前 NETEASE_REFRESH_RANDOM_PAGES 页内随机跳一页（排除第 0 页，
-    // 保证每次下拉都是新一批）。游标从该页继续，上拉加载往后翻。
-    const page: number = 1 + Math.floor(Math.random() * (NETEASE_REFRESH_RANDOM_PAGES - 1));
+    // 榜单按官方顺序整表刷新，普通分类从随机页开始换一批。
+    const page: number = this.playlistCategory === '榜单' ? 0 :
+      1 + Math.floor(Math.random() * (NETEASE_REFRESH_RANDOM_PAGES - 1));
     try {
       await this.loadNeteaseFirstPage(page * NETEASE_PAGE_SIZE);
     } finally {
       this.refreshing = false;
     }
+  }
+
+  @Builder
+  private ChartEntry(index: number) {
+    Button() {
+      Row({ space: 6 }) {
+        Column({ space: 3 }) {
+          Text(this.playlistCategory === '韩语' ? 'Circle Chart' : (this.playlistCategory === '全部' ? 'B站音乐中心' : 'B站 · 按播放量'))
+            .fontSize(11).fontWeight(FontWeight.Medium).fontColor(this.themeDeep)
+          Text(chartPairs[this.playlistCategory][index])
+            .fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(HorizontalAlign.Start).layoutWeight(1)
+        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(13).fontColor([$r('app.color.text_secondary')])
+      }
+      .width('100%')
+    }
+    .type(ButtonType.Normal).layoutWeight(1).height(62)
+    .backgroundColor($r('app.color.bg_card')).borderRadius(12)
+    .padding({ left: 12, right: 10 })
+    .accessibilityText('打开' + chartPairs[this.playlistCategory][index])
+    .onClick((): void => {
+      const name: string = chartPairs[this.playlistCategory][index];
+      NavStackHolder.push('NeteasePlaylist', new NeteasePlaylistRouteParam('chart:' + name, name, ''));
+    })
+  }
+
+  @Builder
+  private PlaylistCategories() {
+    Scroll() {
+      Row({ space: 8 }) {
+        ForEach(PLAYLIST_CATEGORIES, (name: string): void => {
+          Button(name, { type: ButtonType.Capsule })
+            .fontSize(12)
+            .fontWeight(this.playlistCategory === name ? FontWeight.Medium : FontWeight.Normal)
+            .height(28)
+            .padding({ left: 12, right: 12 })
+            .responseRegion({ x: 0, y: -5, width: '100%', height: 38 })
+            .fontColor(this.playlistCategory === name ? this.themeOn : $r('sys.color.font_secondary'))
+            .backgroundColor(this.playlistCategory === name ? this.themePrimary : $r('app.color.bg_card'))
+            .accessibilityText(name + (this.playlistCategory === name ? '，已选中' : '歌单'))
+            .onClick((): void => {
+              if (this.playlistCategory !== name) {
+                this.playlistCategory = name;
+                this.loadNeteaseFirstPage();
+              }
+            })
+        }, (name: string): string => name)
+      }
+      .padding({ left: NAV_H_PADDING, right: NAV_H_PADDING, top: 4, bottom: 6 })
+    }
+    .width('100%')
+    .align(Alignment.Start)
+    .scrollable(ScrollDirection.Horizontal)
+    .scrollBar(BarState.Off)
   }
 
   private resetNetease(): void {
@@ -1805,19 +2158,25 @@ export struct HomePage {
    * neteaseLoadedOnce 只在成功时置位（失败后切走再切回自动重试）。
    */
   private async loadNeteaseFirstPage(startOffset: number = 0): Promise<void> {
-    if (this.loadingNetease) {
-      return;
-    }
+    const request: number = ++this.playlistRequest;
+    const category: string = this.playlistCategory;
+    this.neteaseLoadedOnce = false;
     this.loadingNetease = true;
     this.resetNetease();
     try {
       let usedOffset: number = startOffset;
       let result: NeteaseHotPlaylistsResult =
-        await fetchNeteaseHotPlaylists(NETEASE_PAGE_SIZE, usedOffset);
+        await fetchNeteaseHotPlaylists(NETEASE_PAGE_SIZE, usedOffset, category);
+      if (request !== this.playlistRequest) {
+        return;
+      }
       if (startOffset > 0 && result.playlists.length === 0) {
         // 随机页越界/空：兜底回第一页，别让用户刷出空列表
         usedOffset = 0;
-        result = await fetchNeteaseHotPlaylists(NETEASE_PAGE_SIZE, 0);
+        result = await fetchNeteaseHotPlaylists(NETEASE_PAGE_SIZE, 0, category);
+        if (request !== this.playlistRequest) {
+          return;
+        }
       }
       this.neteasePlaylists = result.playlists;
       this.neteaseOffset = usedOffset + result.playlists.length;
@@ -1826,16 +2185,22 @@ export struct HomePage {
     } catch (e) {
       console.error(`loadNeteaseFirstPage failed: ${JSON.stringify(e)}`);
     } finally {
-      this.loadingNetease = false;
+      if (request === this.playlistRequest) {
+        this.loadingNetease = false;
+      }
     }
   }
 
   /** 热门歌单上拉加载更多（offset 游标翻页；整页去重后无新增即收口） */
   private async loadNeteaseMore(): Promise<void> {
+    const request: number = this.playlistRequest;
     this.loadingMore = true;
     try {
       const result: NeteaseHotPlaylistsResult =
-        await fetchNeteaseHotPlaylists(NETEASE_PAGE_SIZE, this.neteaseOffset);
+        await fetchNeteaseHotPlaylists(NETEASE_PAGE_SIZE, this.neteaseOffset, this.playlistCategory);
+      if (request !== this.playlistRequest) {
+        return;
+      }
       // 按 id 去重后增量合并（接口翻页偶发跨页重复，loadMoreCenter 同款防御）
       const seen: Set<string> = new Set<string>();
       for (let i = 0; i < this.neteasePlaylists.length; i++) {
@@ -1858,6 +2223,9 @@ export struct HomePage {
         this.neteaseHasMore = false;
       }
     } catch (e) {
+      if (request !== this.playlistRequest) {
+        return;
+      }
       console.error(`loadNeteaseMore failed: ${JSON.stringify(e)}`);
       this.toast('加载更多失败，请稍后重试', 1800);
     } finally {
@@ -1865,20 +2233,12 @@ export struct HomePage {
     }
   }
 
-  /**
-    * 加载中 / 空数据的统一展示区（B 站两个页签的冷启动专用）。
-    * 加载中：骨架屏（形状贴合 TrackItem 的 40 圆头像 + 两条文字条，纯静态占位），
-    * 占位形状对齐内容布局，加载完成内容「落位」不跳。
-    * 网易云页签（netease / ranking）不走这里：本区位于 Refresh 之前（列表上方），
-    * 会话中切入懒加载页签时若在此插入整屏骨架，会把搜索框/快捷卡/chips 整体
-    * 顶出屏幕、数据落地再弹回（用户感知「闪屏」）；其骨架/空态改为列表内
-    * chips 下方原位渲染。
-    */
+  /** 推荐与音乐中心的骨架和空态在分类行下方原位展示。 */
   @Builder
   HomeStateArea(): void {
-    if (this.tab !== 'netease' && this.tab !== 'ranking' && this.homeLoading() && this.currentListLength() === 0) {
+    if (this.homeLoading()) {
       this.SkeletonArea()
-    } else if (this.tab !== 'netease' && this.tab !== 'ranking' && !this.homeLoading() && this.currentListLength() === 0) {
+    } else {
       // 推荐位被筛选滤成空（raw 有内容、展示为 0）：提示 + 直达「首页筛选」设置页
       if (this.tab === 'recommend' && this.recommendRaw.length > 0 && this.feedFilterActive()) {
         Column() {
@@ -1893,7 +2253,8 @@ export struct HomePage {
               NavStackHolder.push('HomeFeedFilter', undefined);
             })
         }
-        .margin({ top: this.listStartOffset() + 48 })
+        .width('100%')
+        .padding({ top: 36 })
       } else {
         Column() {
           Text('暂无数据')
@@ -1907,7 +2268,8 @@ export struct HomePage {
               this.reloadCurrentTab();
             })
         }
-        .margin({ top: this.listStartOffset() + 48 })
+        .width('100%')
+        .padding({ top: 36 })
       }
     }
   }
@@ -1924,8 +2286,6 @@ export struct HomePage {
       }, (_i: number): string => `sk_${_i}`)
     }
     .width('100%')
-    // 内容列不再整体 padding top（列表穿透需要），骨架区自己补内容起始让位
-    .padding({ top: this.listStartOffset() })
   }
 
   /**
@@ -1969,11 +2329,313 @@ export struct HomePage {
     })
   }
 
-  /**
-   * 热歌榜单曲行（ranking tab）：榜位序号 + 封面 + 歌名 /「歌手 · 时长」副行，
-    * 整行点按即播（playHotSongAt 实时匹配 B 站音源）；匹配中的行行尾转圈。
-    * 版式参照 NeteasePlaylistPage 曲目行，加封面与前三名高亮。
-    */
+  @Builder
+  private RoamTransport() {
+    Row() {
+      Button() {
+        SymbolGlyph($r('sys.symbol.backward_end_fill')).fontSize(15).fontColor([Color.White])
+      }
+      .type(ButtonType.Circle).width(40).height(40).backgroundColor(Color.Transparent)
+      .accessibilityText('上一首')
+      .enabled(this.playingQueue.length > 0)
+      .onClick((): void => { this.player.stepFromControls(false); })
+      Button() {
+        SymbolGlyph(this.isPlaying ? $r('sys.symbol.pause_fill') : $r('sys.symbol.play_fill'))
+          .fontSize(17).fontColor([Color.White])
+      }
+      .type(ButtonType.Circle).width(40).height(40).backgroundColor('#28FFFFFF')
+      .accessibilityText(this.isPlaying ? '暂停当前歌曲' : '继续当前歌曲')
+      .onClick((): void => { this.player.togglePlay(); })
+      Button() {
+        SymbolGlyph($r('sys.symbol.forward_end_fill')).fontSize(15).fontColor([Color.White])
+      }
+      .type(ButtonType.Circle).width(40).height(40).backgroundColor(Color.Transparent)
+      .accessibilityText('下一首').enabled(this.playingQueue.length > 0)
+      .onClick((): void => { this.player.stepFromControls(true); })
+    }
+  }
+
+  @Builder
+  private CardTab(label: string, moment: boolean) {
+    Column({ space: 4 }) {
+      Text(label).fontSize(14).fontWeight(this.momentTab === moment ? FontWeight.Bold : FontWeight.Medium)
+        .fontColor(this.momentTab === moment ? Color.White : '#CAFFFFFF')
+      Row().width(16).height(2).borderRadius(1)
+        .backgroundColor(this.momentTab === moment ? Color.White : Color.Transparent)
+    }
+    .padding({ left: 8, right: 8, top: 5 }).height(40).justifyContent(FlexAlign.Center)
+    .accessibilityGroup(true).accessibilityText(label + (this.momentTab === moment ? '，已选中' : ''))
+    .onClick((): void => this.selectCard(moment))
+  }
+
+  private skyIcon(): string {
+    const hour: number = new Date(this.cardTime).getHours();
+    const night: boolean = hour < 6 || hour >= 18;
+    switch (this.conditions?.topic) {
+      case '晴': return night ? '🌙' : '☀️';
+      case '阴': return '☁️';
+      case '多云': return night ? '☁️' : '⛅';
+      case '雨': return '🌧️';
+      case '雪': return '❄️';
+      case '风': return '🍃';
+      case '雾': return '🌫️';
+      default: return night ? '🌙' : hour < 10 ? '🌅' : hour < 17 ? '🎧' : '🌇';
+    }
+  }
+
+  private sceneIcon(): string {
+    if (this.scene.festivalCount) {
+      return this.scene.festival === '春节' ? '🏮' : '🎄';
+    }
+    switch (this.scene.name) {
+      case '上班路上': return '🚇';
+      case '下班路上': return '🚗';
+      case '上午专注': return '🎧';
+      case '午间小憩': return '🍵';
+      case '下午提神': return '⚡';
+      case '傍晚兜风': return '🌆';
+      case '深夜同行': return '🌌';
+      case '假日慢醒': return '🥐';
+      case '清晨醒来': return '🌅';
+      case '午后散步': return '🚲';
+      default: return '🎶';
+    }
+  }
+
+  private cardStatus(): string {
+    const now: Date = new Date(this.cardTime);
+    if (now.getSeconds() % 30 < 15) {
+      return this.conditions ? this.skyIcon() + ' ' + (this.conditions.label.split(' ').pop() ?? '') :
+        '📅 周' + '日一二三四五六'.charAt(now.getDay());
+    }
+    const icon: string = now.getHours() < 6 || now.getHours() >= 18 ? '🌙' : now.getHours() < 11 ? '☕' : '🎧';
+    return icon + ' ' + String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
+  }
+
+  private queueCounter(): string {
+    const id: string = this.currentTrack?.id ?? '';
+    const position: number = this.playingQueue.findIndex((track: Track): boolean => track.id === id) + 1;
+    return (position > 0 ? position + '/' : '') + this.playingQueue.length;
+  }
+
+  @Builder
+  private CardHeading() {
+    Row() {
+      Text(this.cardStatus()).fontSize(13).fontColor('#F0FFFFFF')
+        .maxLines(1).width(this.windowWidthVp < 360 ? 59 : 74)
+        .accessibilityText(this.cardTime % 30000 < 15000 && this.conditions ? this.conditions.label : this.cardStatus())
+      Blank()
+      this.CardTab('随机漫游', false)
+      this.CardTab('此刻听', true)
+      Blank()
+      Row({ space: 4 }) {
+        if (this.playingQueue.length > 0) {
+          SymbolGlyph(this.shuffled ? $r('sys.symbol.shuffle') : $r('sys.symbol.music_note_list'))
+            .fontSize(13).fontColor(['#D9FFFFFF'])
+          Text(this.queueCounter()).fontSize(12).minFontSize(10).maxFontSize(12)
+            .maxLines(1).fontColor('#EFFFFFFF').flexShrink(1)
+        }
+      }
+      .justifyContent(FlexAlign.End).width(this.windowWidthVp < 360 ? 59 : 74).height(40)
+    }.width('100%').height(40).padding({ left: 13, right: 13 })
+  }
+
+  @Builder
+  private GroupActions() {
+    Row() {
+      if (this.momentTab) {
+        Row({ space: 5 }) {
+          Text(this.sceneIcon()).fontSize(15)
+          Text(this.scene.name).fontSize(13).fontColor(Color.White)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+        }.layoutWeight(1).height(40)
+      } else {
+        Row() {
+          ForEach(['熟悉', '默认', '新颖'], (mode: string): void => {
+            Text(mode).fontSize(12).fontColor(this.roamMode === mode ? Color.White : '#CCFFFFFF')
+              .fontWeight(this.roamMode === mode ? FontWeight.Bold : FontWeight.Normal)
+              .textAlign(TextAlign.Center).height(27).width(this.windowWidthVp < 390 ? 36 : 41)
+              .borderRadius(14).backgroundColor(this.roamMode === mode ? '#33FFFFFF' : Color.Transparent)
+              .responseRegion({ x: 0, y: -6, width: '100%', height: 40 })
+              .accessibilityText(mode + (this.roamMode === mode ? '，已选中' : '模式'))
+              .onClick((): void => {
+                if (this.roamMode !== mode && !this.startingRecommendation) {
+                  this.cancelChoice();
+                  this.roamMode = mode;
+                }
+              })
+          }, (mode: string): string => mode)
+        }.height(40).layoutWeight(1)
+      }
+      Button() {
+        Row({ space: 5 }) {
+          if (this.roaming && !this.startingRecommendation) {
+            LoadingProgress().width(13).height(13).color('#20202A')
+          } else {
+            SymbolGlyph(this.currentGroup() ? $r('sys.symbol.shuffle') : $r('sys.symbol.music_note_list'))
+              .fontSize(13).fontColor(['#20202A'])
+          }
+          Text(this.roaming && !this.startingRecommendation ? '选歌中' :
+            this.currentGroup() ? '换一组' : '播放这组')
+            .fontSize(12).maxLines(1).fontWeight(FontWeight.Medium).fontColor('#20202A')
+        }
+      }
+      .type(ButtonType.Capsule).height(32).width(88).backgroundColor(Color.White)
+      .responseRegion({ x: 0, y: -4, width: '100%', height: 40 })
+      .enabled(!this.roaming).onClick((): void => { this.chooseGroup(); })
+    }.width('100%').height(40)
+  }
+
+  @Builder
+  private RecommendActions() {
+    Row({ space: 7 }) {
+      Stack() {
+        SymbolGlyph($r('sys.symbol.play_fill')).fontSize(12).fontColor([this.themeOn]).translate({ x: 1 })
+      }.width(25).height(25).backgroundColor(this.themePrimary).borderRadius(13)
+      Text(this.startingRecommendation ? '检查音源…' : '播放全部')
+        .fontSize(15).fontColor($r('app.color.text_primary')).fontWeight(FontWeight.Medium)
+      Text(this.recommend.length + ' 首').fontSize(12).fontColor($r('app.color.text_secondary'))
+    }
+    .height(44).padding({ left: NAV_H_PADDING, right: NAV_H_PADDING })
+    .enabled(!this.roaming).accessibilityGroup(true).accessibilityText('播放全部推荐，' + this.recommend.length + ' 首')
+    .onClick((): void => { this.chooseGroup(true); })
+  }
+
+
+  @Builder
+  private RoamCard() {
+    Stack() {
+      // 小图铺底取色，独立的方形封面保留整张原图的构图。
+      if (this.currentTrack?.coverUrl) {
+        Image(toThumbUrl(this.currentTrack?.coverUrl ?? '', 240))
+          .width('100%')
+          .height('100%')
+          .objectFit(ImageFit.Cover)
+          .blur(52)
+          .scale({ x: 1.15, y: 1.3 })
+          .draggable(false)
+          .accessibilityLevel('no')
+          .hitTestBehavior(HitTestMode.None)
+      }
+      Column()
+        .width('100%')
+        .height('100%')
+        .linearGradient({ angle: 110, colors: [[this.momentTab ? '#80' + this.scene.color.slice(1) : '#60171A27', 0],
+          ['#AC131521', 0.55], ['#94111420', 1]] })
+        .hitTestBehavior(HitTestMode.None)
+
+      Column() {
+        this.CardHeading()
+        Row({ space: 12 }) {
+          if (this.windowWidthVp >= 390) {
+            if (this.currentTrack?.coverUrl) {
+              CoverImage({
+                url: toThumbUrl(this.currentTrack?.coverUrl ?? '', 240),
+                imgWidth: 76, imgHeight: 76, imgRadius: 10
+              })
+            } else {
+              Stack() {
+                SymbolGlyph($r('sys.symbol.waveform')).fontSize(26).fontColor([Color.White])
+              }
+              .width(76).height(76).borderRadius(10)
+              .backgroundColor('#20FFFFFF')
+            }
+          }
+          Column() {
+            Row({ space: 4 }) {
+              Column({ space: 2 }) {
+                Text(compactPlaybackTitle(this.currentTrack?.title ?? '') || (this.momentTab ? '此刻听' : '随机漫游'))
+                  .accessibilityText(this.currentTrack ? '打开播放页，' + this.currentTrack.title : (this.momentTab ? '此刻听' : '随机漫游'))
+                  .fontWeight(FontWeight.Bold)
+                  .fontSize(16)
+                  .fontColor(Color.White)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text(this.currentTrack?.artist || (this.currentTrack ? 'BiliMusic' : this.momentTab ? '听听现在适合的歌' : '选个模式，听点喜欢的歌'))
+                  .fontSize(12)
+                  .fontColor('#D9FFFFFF')
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+              if (this.currentTrack) {
+                this.RoamTransport()
+              }
+            }
+            .width('100%')
+            this.GroupActions()
+          }
+          .layoutWeight(1)
+          .height('100%')
+          .justifyContent(FlexAlign.SpaceBetween)
+        }
+        .padding({ left: 12, right: 10, top: 6, bottom: 9 })
+        .width('100%')
+        .layoutWeight(1)
+      }.width('100%').height('100%')
+    }
+    .width('100%')
+    .height(ROAM_CARD_HEIGHT_VP)
+    .onVisibleAreaChange([0.1], (visible: boolean): void => {
+      this.cardVisible = visible;
+      this.updateCardClock();
+    })
+    // 子按钮优先响应。点封面、文字和留白只打开播放页，不切歌、不启动漫游。
+    .onClick((): void => {
+      if (this.currentTrack && !this.roaming) {
+        const seq: number = AppStorage.get<number>(STORE_CARD_OPEN_PLAYER_SEQ) ?? 0;
+        AppStorage.setOrCreate(STORE_CARD_OPEN_PLAYER_SEQ, seq + 1);
+      }
+    })
+    .borderRadius(16)
+    .clip(true)
+    .linearGradient({ angle: 110, colors: [[this.momentTab ? this.scene.color : this.themeDeep, 0],
+      [this.momentTab ? '#26344D' : this.themePrimary, 1]] })
+  }
+
+  @Builder
+  private RecentActions() {
+    if (this.recentTracks.length === 0) {
+      Column({ space: 8 }) {
+        SymbolGlyph($r('sys.symbol.clock_fill')).fontSize(28).fontColor([$r('app.color.text_tertiary')])
+        Text('最近 7 天还没有播放记录').fontSize(14).fontColor($r('app.color.text_secondary'))
+        Button('去听推荐').fontSize(13).height(36)
+          .backgroundColor(this.themePrimary).fontColor(this.themeOn)
+          .onClick((): void => { this.tab = 'recommend'; })
+      }
+      .padding({ top: 36 })
+      .width('100%')
+    } else {
+      Row({ space: 8 }) {
+        Button('播放全部')
+          .height(36)
+          .fontSize(13)
+          .fontColor(this.themeOn)
+          .backgroundColor(this.themePrimary)
+          .onClick((): void => {
+            if (this.recentTracks.length > 0) {
+              NeteasePlayChain.getInstance().cancel();
+              this.player.playAll(this.recentTracks);
+            }
+          })
+        Text(`近 7 天 · ${this.recentTracks.length} 首`)
+          .layoutWeight(1)
+          .fontSize(12)
+          .fontColor($r('app.color.text_secondary'))
+          .maxLines(1)
+        Button('管理')
+          .height(36)
+          .fontSize(13)
+          .fontColor($r('app.color.text_primary'))
+          .backgroundColor($r('app.color.bg_card'))
+          .onClick((): void => { NavStackHolder.push('Recent', undefined); })
+      }
+      .width('100%')
+      .padding({ left: NAV_H_PADDING, right: NAV_H_PADDING, bottom: 8 })
+    }
+  }
+
   /**
    * 入口式搜索框：只承载「点进去搜」的意图 —— 真实输入 / 历史 / 结果全在 'Search' 二级页
    * （push 后输入框自动聚焦）。样式与二级页 Search 输入框同语言
@@ -2011,7 +2673,11 @@ export struct HomePage {
 
   /** 「⋯」标准菜单项（bindMenu + MenuElement 数组） */
   private trackMenuItems(track: Track): MenuElement[] {
-    return [
+    const actions: MenuElement[] = [
+      {
+        value: '下一首播放',
+        action: (): void => { this.player.queueNext(track); }
+      },
       {
         value: '加入队列',
         action: (): void => {
@@ -2042,7 +2708,16 @@ export struct HomePage {
         action: (): void => {
           this.openUpSpace(track);
         }
-      },
+      }
+    ];
+    if (this.tab === 'recent') {
+      actions.push({
+        value: '从记录移除',
+        action: (): void => { LibraryStore.removeRecentTrack(track.id); }
+      });
+      return actions;
+    }
+    actions.push(
       {
         value: isTrackUpBlocked(track, this.ensureFilterCompiled()) ? '取消屏蔽此 UP' : '屏蔽此 UP',
         action: (): void => {
@@ -2055,7 +2730,8 @@ export struct HomePage {
           this.openQuickTitleBlock(track);
         }
       }
-    ];
+    );
+    return actions;
   }
 
   /**
@@ -2637,6 +3313,45 @@ export struct HomePage {
     .width('100%')
   }
 
+  private playHomeTrack(track: Track, recent: boolean): void {
+    if (recent) {
+      this.player.playRecentFromHistory(track);
+    } else {
+      openCollectionOrPlay(track, this.player);
+    }
+  }
+
+  private heardTextOf(track: Track, recent: boolean): string {
+    if (!recent) {
+      return '';
+    }
+    const pos: number = MusicPlayer.resumePosition(track, track.lastPosSec ?? 0);
+    return pos > 0 ? `上次听到 ${formatDurationText(pos)}` : '';
+  }
+
+  @Builder
+  private TrackList(source: ArrayDataSource<Track>, rows: RowDataSource<Track>, recent: boolean) {
+    if (this.rowColumns() > 1) {
+      LazyForEach(rows, (row: RowOf<Track>, rowIndex: number): void => {
+        ListItem() {
+          this.TrackColumnsRow(row, rowIndex, recent)
+        }
+      }, (row: RowOf<Track>): string => this.rowKeyOf(row, recent))
+    } else {
+      LazyForEach(source, (t: Track, index: number): void => {
+        ListItem() {
+          TrackItem({
+            track: t,
+            entranceIndex: index,
+            heardText: this.heardTextOf(t, recent),
+            onPlay: (tr: Track): void => { this.playHomeTrack(tr, recent); },
+            moreMenuItems: (tr: Track): MenuElement[] => this.trackMenuItems(tr)
+          })
+        }
+      }, (t: Track): string => recent ? `recent_${t.id}_${t.lastPosSec ?? 0}` : t.id)
+    }
+  }
+
   /**
     * 多列行渲染（RowOf N 槽，平板横屏铺满改造）：行内 ForEach 展开 N 槽，
    * 槽间 Blank 间隔（网格）/ 槽 left margin（长条，TrackItem 自带内边距不加
@@ -2646,7 +3361,7 @@ export struct HomePage {
    * rowIndex 供长条模式入场错峰（entranceIndex = rowIndex*cols + slotIndex）。
    */
   @Builder
-  TrackColumnsRow(row: RowOf<Track>, rowIndex: number): void {
+  TrackColumnsRow(row: RowOf<Track>, rowIndex: number, recent: boolean): void {
     Row() {
       ForEach(row.slots, (slot: Track | null, slotIndex: number): void => {
         if (this.isGrid()) {
@@ -2656,10 +3371,8 @@ export struct HomePage {
           if (slot !== null) {
             TrackCard({
                track: slot,
-               onPlay: (tr: Track): void => {
-                 // 先查后分流：多 P 合集跳合集详情页，单曲回落直接播放
-                 openCollectionOrPlay(tr, this.player);
-               },
+               heardText: this.heardTextOf(slot, recent),
+               onPlay: (tr: Track): void => { this.playHomeTrack(tr, recent); },
                moreMenuItems: (tr: Track): MenuElement[] => this.trackMenuItems(tr)
              }).layoutWeight(1)
           } else {
@@ -2670,10 +3383,8 @@ export struct HomePage {
             TrackItem({
                track: slot,
                entranceIndex: rowIndex * this.rowColumns() + slotIndex,
-               onPlay: (tr: Track): void => {
-                 // 先查后分流：多 P 合集跳合集详情页，单曲回落直接播放
-                 openCollectionOrPlay(tr, this.player);
-               },
+               heardText: this.heardTextOf(slot, recent),
+               onPlay: (tr: Track): void => { this.playHomeTrack(tr, recent); },
                moreMenuItems: (tr: Track): MenuElement[] => this.trackMenuItems(tr)
              })
               .layoutWeight(1)
@@ -2700,11 +3411,14 @@ export struct HomePage {
    * 模式前缀保证「网格↔长条同列数切换」时 key 变化强制重建行内组件
    * （TrackCard ↔ TrackItem），防 LazyForEach 缓存行内容陈旧。
    */
-  private rowKeyOf(row: RowOf<Track>): string {
+  private rowKeyOf(row: RowOf<Track>, recent: boolean): string {
     let key: string = this.isGrid() ? 'g' : 'l';
     for (let i = 0; i < row.slots.length; i++) {
       const s: Track | null = row.slots[i];
       key += `|${s !== null ? s.id : 'x'}`;
+      if (recent && s !== null) {
+        key += `_${s.lastPosSec ?? 0}`;
+      }
     }
     return key;
   }
@@ -2767,8 +3481,6 @@ export struct HomePage {
   build() {
     Stack() {
       Column() {
-        this.HomeStateArea()
-
         // 下拉刷新 + 上拉加载更多都挂在 List 上：
         // Refresh 只包住列表（入口搜索框 / chips 随内容滚动、不参与下拉独立手势）。
         Refresh({
@@ -2814,76 +3526,63 @@ export struct HomePage {
             .width('100%')
             .padding({ left: NAV_H_PADDING, right: NAV_H_PADDING })
 
-            // 头部条目 2：快捷卡行（搜索框之下 / 分类 chips 之上）：最近播放卡
-            // + 收藏歌单卡（歌单 ⋯ 菜单「加入首页」自选），最多 5 卡横滑；点播放
-            // 按钮起播 / 点卡跳转（见 HomeQuickCards）。卡行高度计入
-            // HOME_TABS_FLIP_VP（chips 触栏判定阈值同步加高，见该常量注释）。
-            // 外观设置「首页快捷卡」开关（showHomeCards 镜像）关闭时整行隐藏，
-            // 卡片数据照常维护、重新打开即恢复；阈值经 tabsFlipVp 动态收缩。
             if (this.showHomeCards) {
               ListItem() {
-                HomeQuickCards({
-                  recentTracks: this.recentTracks,
-                  cardPlaylists: this.cardPlaylists,
-                  upArchiveCounts: this.upArchiveCounts,
-                  onAddClick: (): void => {
-                    this.onAddCardClick();
-                  },
-                  onRemoveCard: (p: Playlist): void => {
-                    this.removeHomeCard(p);
-                  },
-                  onReplaceCard: (p: Playlist): void => {
-                    this.openReplaceCardPicker(p);
-                  }
-                })
+                this.RoamCard()
               }
               .width('100%')
+              .padding({ left: NAV_H_PADDING, right: NAV_H_PADDING })
             }
 
-            // 头部条目 3：分类 chip 条（推荐 / 排行榜 / 音乐中心，MusicHome
-            // CategoryChipsSection 同款；点击写 STORE_SEARCH_TAB 切换下方内容）。
             ListItem() {
               HomeCategoryChips()
             }
             .width('100%')
 
+            if ((this.tab === 'recommend' || this.tab === 'center') && this.currentListLength() === 0) {
+              ListItem() {
+                this.HomeStateArea()
+              }
+            }
+
+            if (this.tab === 'netease') {
+              ListItem() {
+                this.PlaylistCategories()
+              }
+              ListItem() {
+                Row({ space: 10 }) {
+                  this.ChartEntry(0)
+                  this.ChartEntry(1)
+                }
+                .width('100%').padding({ left: NAV_H_PADDING, right: NAV_H_PADDING, top: 6, bottom: 6 })
+              }
+            }
+
             if (this.tab === 'recommend') {
-              // 多列行（平板横屏 3~4 列铺满 / 大封面竖屏双列网格）：
-              // 行数据源列数由 onColumnsChanged 联动；单列走原 TrackItem 路径。
-              if (this.rowColumns() > 1) {
-                LazyForEach(
-                  this.recommendRows,
-                  (row: RowOf<Track>, rowIndex: number): void => {
-                    ListItem() {
-                      this.TrackColumnsRow(row, rowIndex)
-                    }
-                  },
-                  (row: RowOf<Track>): string => this.rowKeyOf(row)
-                )
-              } else {
-                LazyForEach(
-                  this.recommendSource,
-                  (t: Track, index: number): void => {
-                    ListItem() {
-                      TrackItem({
-                         track: t,
-                         entranceIndex: index,
-                         onPlay: (tr: Track): void => {
-                           // 先查后分流：多 P 合集跳合集详情页，单曲回落直接播放
-                           openCollectionOrPlay(tr, this.player);
-                         },
-                         moreMenuItems: (tr: Track): MenuElement[] => this.trackMenuItems(tr)
-                       })
-                    }
-                  },
-                  (t: Track): string => t.id
-                )
+              if (this.recommend.length > 0) {
+                ListItem() {
+                  this.RecommendActions()
+                }
+              }
+              this.TrackList(this.recommendSource, this.recommendRows, false)
+            } else if (this.tab === 'recent') {
+              ListItem() {
+                this.RecentActions()
+              }
+              this.TrackList(this.recentSource, this.recentRows, true)
+            } else if (this.tab === 'pinned') {
+              ListItem() {
+                HomeQuickCards({
+                  cardPlaylists: this.cardPlaylists,
+                  upArchiveCounts: this.upArchiveCounts,
+                  onAddClick: (): void => { this.onAddCardClick(); },
+                  onRemoveCard: (p: Playlist): void => { this.removeHomeCard(p); },
+                  onReplaceCard: (p: Playlist): void => { this.openReplaceCardPicker(p); }
+                })
               }
             } else if (this.tab === 'ranking') {
               // 热歌榜页签：网易云热歌榜单曲行（HotSongRow），点击实时搜
               // B 站匹配播放（playHotSongAt），无连播链。首次切入懒加载：
-              // 骨架/空态在列表内原位渲染（chips 下方），不走 HomeStateArea
-              // 顶部占位 —— 那会把搜索框/快捷卡/chips 顶飞再弹回（闪屏）。
               // 骨架 index 传 -1：不播入场错峰，纯静态。单曲行单列渲染，
               // 不做多列 / 大封面网格。
               if (this.loadingHotChart && this.hotSongs.length === 0) {
@@ -2945,44 +3644,14 @@ export struct HomePage {
                 )
               }
             } else if (this.tab === 'center') {
-              // 音乐中心页签：同上（TrackColumnsRow 内部分支）
-              if (this.rowColumns() > 1) {
-                LazyForEach(
-                  this.centerRows,
-                  (row: RowOf<Track>, rowIndex: number): void => {
-                    ListItem() {
-                      this.TrackColumnsRow(row, rowIndex)
-                    }
-                  },
-                  (row: RowOf<Track>): string => this.rowKeyOf(row)
-                )
-              } else {
-                LazyForEach(
-                  this.centerSource,
-                  (t: Track, index: number): void => {
-                    ListItem() {
-                      TrackItem({
-                         track: t,
-                         entranceIndex: index,
-                         onPlay: (tr: Track): void => {
-                           // 先查后分流：多 P 合集跳合集详情页，单曲回落直接播放
-                           openCollectionOrPlay(tr, this.player);
-                         },
-                         moreMenuItems: (tr: Track): MenuElement[] => this.trackMenuItems(tr)
-                       })
-                    }
-                  },
-                  (t: Track): string => t.id
-                )
-              }
+              this.TrackList(this.centerSource, this.centerRows, false)
             } else if (this.tab === 'netease') {
               // 热门歌单页签：双模式镜像上面三个页签 —— 长条模式
               // NeteasePlaylistRow（TrackItem 版式小封面行）、大封面模式
               // NeteasePlaylistCard（TrackCard 版式网格卡），点击均进
               // NeteasePlaylist 预览页（点歌实时搜 B 站匹配 / 导入本地歌单）。
               // 首次切入懒加载：骨架/空态在列表内原位渲染（chips 下方），
-              // 不走 HomeStateArea 顶部占位 —— 那会把搜索框/快捷卡/chips
-              // 顶飞再弹回（闪屏）。骨架 index 传 -1：不播入场错峰，纯静态。
+              // 骨架 index 传 -1：不播入场错峰，纯静态。
               if (this.loadingNetease && this.neteasePlaylists.length === 0) {
                 ForEach(SKELETON_ROW_INDEXES, (_i: number): void => {
                   ListItem() {
@@ -3035,7 +3704,7 @@ export struct HomePage {
             // 只换内容不插拔、高度恒定，数据落地帧尾部 extent 只增不减，底部弹簧
             // 过滚动不被收缩强制解析（防加载下一页时列表整体跳动）。
             // 加载态是单行转圈：为固定高度做的取舍，首屏/下拉刷新骨架不动。
-            if (this.currentListLength() > 0) {
+            if (this.tab !== 'recent' && this.tab !== 'pinned' && this.currentListLength() > 0) {
               ListItem() {
                 Row() {
                   if (this.loadingMore) {
@@ -3133,7 +3802,7 @@ export struct HomePage {
       .width('100%')
       .height('100%')
       // ⚠️ 不再整体 padding top：列表视口要铺满全屏（占位条目负责让出栏高），
-      // 否则条目在栏底被裁掉、永远滑不进模糊板下方。骨架/空态区各自补 listStartOffset()。
+      // 否则条目在栏底被裁掉、永远滑不进模糊板下方。骨架与空态在分类行下方显示。
       // 大屏适配：内容列收窄居中（折叠屏展开 600vp / 平板 720vp，见 BreakpointConstants）。
       // 根 Stack 默认居中对齐，直接给内容列挂上限即可，不需要额外包一层。
       // 横屏宽屏 / 平板：铺满口径（fillContentMaxWidth）——平板横屏 min(窗口宽,1660)

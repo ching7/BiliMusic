@@ -5,6 +5,7 @@
  * 端点都是网易云老 web API（与 PlaylistImporter 的 v6/v3 直连同族，匿名可用）：
  *   · 热门榜：GET https://music.163.com/api/playlist/list?cat=全部&order=hot&limit=&offset=
  *     返回 `{ code, more, playlists: [...] }`；more = 还有下一页（分页游标 offset += limit）。
+ *   · 榜单目录：GET https://music.163.com/api/toplist 一次返回完整列表，保留官方顺序。
  *   · 歌单搜索：GET https://music.163.com/api/search/get/web?s=&type=1000&limit=&offset=
  *     返回 `{ code, result: { playlists: [...], playlistCount } }`（type=1000 = 歌单，
  *     offset 游标真分页；total 用 playlistCount 判 hasMore）。
@@ -38,6 +39,7 @@ export interface NeteasePlaylistSummary {
   playCount: number;
   /** 创建者昵称（空 = 未知） */
   creatorName: string;
+  bookCount?: number;
 }
 
 /** 一次分页请求的结果：当前页歌单 + 是否还有下一页 */
@@ -61,12 +63,15 @@ interface NeteaseRawPlaylist {
   coverImgUrl?: string;
   trackCount?: number;
   playCount?: number;
+  bookCount?: number;
+  subscribedCount?: number;
   creator?: NeteaseCreator;
 }
 
 interface NeteasePlaylistListResp {
   code?: number;
   more?: boolean;
+  list?: NeteaseRawPlaylist[];
   playlists?: NeteaseRawPlaylist[];
 }
 
@@ -76,20 +81,24 @@ interface NeteasePlaylistListResp {
  * @param limit 每页条数（首页网格按 30 取）
  * @param offset 分页游标（0 起，下一页 += limit）
  */
-export async function fetchNeteaseHotPlaylists(limit: number, offset: number): Promise<NeteaseHotPlaylistsResult> {
-  const url: string = `https://music.163.com/api/playlist/list?cat=${encodeURIComponent('全部')}`
+export async function fetchNeteaseHotPlaylists(limit: number, offset: number, category: string = '全部'): Promise<NeteaseHotPlaylistsResult> {
+  // 「榜单」是独立目录，使用 list 字段，普通分类使用 playlists。
+  const charts: boolean = category === '榜单';
+  const url: string = charts ? 'https://music.163.com/api/toplist' :
+    `https://music.163.com/api/playlist/list?cat=${encodeURIComponent(category)}`
     + `&order=hot&limit=${limit}&offset=${offset}`;
   const resp: NeteasePlaylistListResp = await HttpUtil.requestJson<NeteasePlaylistListResp>(url, {
     skipCookie: true,
     skipReferer: true,
     headers: { 'Referer': 'https://music.163.com/' }
   });
-  if (resp.code !== 200 || !Array.isArray(resp.playlists)) {
-    throw new Error('网易云热门歌单接口返回异常');
+  const entries: NeteaseRawPlaylist[] | undefined = charts ? resp.list : resp.playlists;
+  if (resp.code !== 200 || !Array.isArray(entries)) {
+    throw new Error('网易云歌单或榜单接口返回异常');
   }
   return {
-    playlists: mapNeteaseRawPlaylists(resp.playlists),
-    hasMore: resp.more === true
+    playlists: mapNeteaseRawPlaylists(entries),
+    hasMore: !charts && resp.more === true
   };
 }
 
@@ -101,6 +110,9 @@ function mapNeteaseRawPlaylists(raw: NeteaseRawPlaylist[]): NeteasePlaylistSumma
   const out: NeteasePlaylistSummary[] = [];
   for (let i = 0; i < raw.length; i++) {
     const p: NeteaseRawPlaylist = raw[i];
+    if (!p) {
+      continue;
+    }
     const id: number | undefined = p.id;
     const name: string = typeof p.name === 'string' ? p.name : '';
     if (typeof id !== 'number' || id <= 0 || name.length === 0) {
@@ -109,11 +121,12 @@ function mapNeteaseRawPlaylists(raw: NeteaseRawPlaylist[]): NeteasePlaylistSumma
     const creator: NeteaseCreator | undefined = p.creator;
     const summary: NeteasePlaylistSummary = {
       id: String(id),
+      bookCount: p.bookCount ?? p.subscribedCount,
       name: name,
       coverUrl: toHttpsUrl(typeof p.coverImgUrl === 'string' ? p.coverImgUrl : ''),
       trackCount: typeof p.trackCount === 'number' ? p.trackCount : 0,
       playCount: typeof p.playCount === 'number' ? p.playCount : 0,
-      creatorName: creator !== undefined && typeof creator.nickname === 'string' ? creator.nickname : ''
+      creatorName: creator && typeof creator.nickname === 'string' ? creator.nickname : ''
     };
     out.push(summary);
   }

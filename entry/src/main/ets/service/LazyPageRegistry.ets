@@ -181,6 +181,11 @@ async function loadByName(name: string): Promise<void> {
       builders.set(name, m.DiaryNewFacesPageWrapped);
       break;
     }
+    case 'ListenDiary': {
+      const m = await import('../pages/ListenDiaryPage');
+      builders.set(name, m.ListenDiaryPageWrapped);
+      break;
+    }
     case 'DiaryTimeline': {
       const m = await import('../pages/DiaryTimelinePage');
       builders.set(name, m.DiaryTimelinePageWrapped);
